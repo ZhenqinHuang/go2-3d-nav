@@ -1,0 +1,17 @@
+* text=auto eol=lf
+*.sh text eol=lf
+*.patch text eol=lf
+*.patch -whitespace
+/.codex_backups export-ignore
+/src/vendor export-ignore
+/third_party export-ignore
+maps/*.pcd export-ignore
+maps/*.pgm export-ignore
+maps/*.yaml export-ignore
+MID360_map.pgm export-ignore
+src/Go2_localization/PCD/*.pcd export-ignore
+src/Go2_localization/fast_lio_localization_ros2/PCD/*.pcd export-ignore
+交付文档.md export-ignore
+/.codex export-ignore
+frames.gv export-ignore
+frames.pdf export-ignore

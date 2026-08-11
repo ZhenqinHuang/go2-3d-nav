@@ -1,0 +1,19 @@
+Device info:
+    Name                          : 	Intel RealSense D435I
+    Serial Number                 : 	000000000001
+    Firmware Version              : 	05.15.01.55
+    Recommended Firmware Version  : 	05.13.00.50
+    Physical Port                 : 	9-9-9
+    Product Id                    : 	0B3A
+    Usb Type Descriptor           : 	3.2
+    Asic Serial Number            : 	000000000002
+
+Stream Profiles supported by Stereo Module
+ Supported modes:
+    stream       resolution      fps       format
+    Depth	  424x240	@ 15Hz	   Z16
+
+Stream Profiles supported by RGB Camera
+ Supported modes:
+    stream       resolution      fps       format
+    Color	  424x240	@ 15Hz	   RGB8

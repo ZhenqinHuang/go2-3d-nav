@@ -1,0 +1,186 @@
+diff --git a/config/mid360.yaml b/config/mid360.yaml
+index b940253..7bd93c3 100644
+--- a/config/mid360.yaml
++++ b/config/mid360.yaml
+@@ -41,14 +41,14 @@
+                             0., 0., 1.]
+ 
+         publish:
+-            path_en: true                # true: publish Path
++            path_en: false               # true: publish Path
+             effect_map_en: false         # true: publish Effects
+-            map_en: true                 # true: publish Map cloud
++            map_en: false                # true: publish Map cloud
+             scan_publish_en:  true       # false: close all the point cloud output
+             dense_publish_en: false      # false: low down the points number in a global-frame point clouds scan.
+             scan_bodyframe_pub_en: true  # true: output the point cloud scans in IMU-body-frame
+ 
+         pcd_save:
+-            pcd_save_en: true
++            pcd_save_en: false
+             interval: -1                 # how many LiDAR frames saved in each pcd file; 
+                                         # -1 : all frames will be saved in ONE pcd file, may lead to memory crash when having too much frames.
+diff --git a/src/laserMapping.cpp b/src/laserMapping.cpp
+index b3e1076..169da51 100644
+--- a/src/laserMapping.cpp
++++ b/src/laserMapping.cpp
+@@ -153,6 +153,7 @@ void SigHandle(int sig)
+ 
+ inline void dump_lio_state_to_log(FILE *fp)  
+ {
++    if (fp == nullptr) return;
+     V3D rot_ang(Log(state_point.rot.toRotationMatrix()));
+     fprintf(fp, "%lf ", Measures.lidar_beg_time - first_lidar_time);
+     fprintf(fp, "%lf %lf %lf ", rot_ang(0), rot_ang(1), rot_ang(2));                   // Angle
+@@ -870,6 +871,17 @@ public:
+         this->get_parameter_or<vector<double>>("mapping.extrinsic_T", extrinT, vector<double>());
+         this->get_parameter_or<vector<double>>("mapping.extrinsic_R", extrinR, vector<double>());
+ 
++        if (runtime_pos_log || pcd_save_en || map_pub_en || path_en || effect_pub_en)
++        {
++            RCLCPP_WARN(this->get_logger(),
++                        "Capture build forces runtime logs and pcd/map/path/effect outputs off");
++        }
++        runtime_pos_log = false;
++        pcd_save_en = false;
++        map_pub_en = false;
++        path_en = false;
++        effect_pub_en = false;
++
+         RCLCPP_INFO(this->get_logger(), "p_pre->lidar_type %d", p_pre->lidar_type);
+ 
+         path.header.stamp = this->get_clock()->now();
+@@ -903,19 +915,37 @@ public:
+         fill(epsi, epsi+23, 0.001);
+         kf.init_dyn_share(get_f, df_dx, df_dw, h_share_model, NUM_MAX_ITERATIONS, epsi);
+ 
+-        /*** debug record ***/
+-        // FILE *fp;
+-        string pos_log_dir = root_dir + "/Log/pos_log.txt";
+-        fp = fopen(pos_log_dir.c_str(),"w");
+-
+-        // ofstream fout_pre, fout_out, fout_dbg;
+-        fout_pre.open(DEBUG_FILE_DIR("mat_pre.txt"),ios::out);
+-        fout_out.open(DEBUG_FILE_DIR("mat_out.txt"),ios::out);
+-        fout_dbg.open(DEBUG_FILE_DIR("dbg.txt"),ios::out);
+-        if (fout_pre && fout_out)
+-            cout << "~~~~"<<ROOT_DIR<<" file opened" << endl;
+-        else
+-            cout << "~~~~"<<ROOT_DIR<<" doesn't exist" << endl;
++        if (runtime_pos_log)
++        {
++            string pos_log_dir = root_dir + "/Log/pos_log.txt";
++            fp = fopen(pos_log_dir.c_str(),"w");
++            if (fp == nullptr)
++            {
++                runtime_pos_log = false;
++            }
++        }
++        if (runtime_pos_log)
++        {
++            fout_pre.open(DEBUG_FILE_DIR("mat_pre.txt"),ios::out);
++            fout_out.open(DEBUG_FILE_DIR("mat_out.txt"),ios::out);
++            fout_dbg.open(DEBUG_FILE_DIR("dbg.txt"),ios::out);
++            if (fp == nullptr || !fout_pre || !fout_out || !fout_dbg)
++            {
++                runtime_pos_log = false;
++                if (fp != nullptr)
++                {
++                    fclose(fp);
++                    fp = nullptr;
++                }
++                if (fout_pre.is_open()) fout_pre.close();
++                if (fout_out.is_open()) fout_out.close();
++                if (fout_dbg.is_open()) fout_dbg.close();
++            }
++            else
++            {
++                cout << "~~~~"<<ROOT_DIR<<" files opened" << endl;
++            }
++        }
+ 
+         /*** ROS subscribe initialization ***/
+         if (p_pre->lidar_type == AVIA)
+@@ -949,9 +979,10 @@ public:
+ 
+     ~LaserMappingNode()
+     {
+-        fout_out.close();
+-        fout_pre.close();
+-        fclose(fp);
++        if (fout_pre.is_open()) fout_pre.close();
++        if (fout_out.is_open()) fout_out.close();
++        if (fout_dbg.is_open()) fout_dbg.close();
++        if (fp != nullptr) fclose(fp);
+     }
+ 
+ private:
+@@ -1028,8 +1059,11 @@ private:
+             feats_down_world->resize(feats_down_size);
+ 
+             V3D ext_euler = SO3ToEuler(state_point.offset_R_L_I);
+-            fout_pre<<setw(20)<<Measures.lidar_beg_time - first_lidar_time<<" "<<euler_cur.transpose()<<" "<< state_point.pos.transpose()<<" "<<ext_euler.transpose() << " "<<state_point.offset_T_L_I.transpose()<< " " << state_point.vel.transpose() \
+-            <<" "<<state_point.bg.transpose()<<" "<<state_point.ba.transpose()<<" "<<state_point.grav<< endl;
++            if (runtime_pos_log && fout_pre.is_open())
++            {
++                fout_pre<<setw(20)<<Measures.lidar_beg_time - first_lidar_time<<" "<<euler_cur.transpose()<<" "<< state_point.pos.transpose()<<" "<<ext_euler.transpose() << " "<<state_point.offset_T_L_I.transpose()<< " " << state_point.vel.transpose() \
++                <<" "<<state_point.bg.transpose()<<" "<<state_point.ba.transpose()<<" "<<state_point.grav<< endl;
++            }
+ 
+             if(0) // If you need to see map point, change to "if(1)"
+             {
+@@ -1076,7 +1110,7 @@ private:
+             // if (map_pub_en) publish_map(pubLaserCloudMap_);
+ 
+             /*** Debug variables ***/
+-            if (runtime_pos_log)
++            if (runtime_pos_log && fp != nullptr && fout_out.is_open())
+             {
+                 frame_num ++;
+                 kdtree_size_end = ikdtree.size();
+@@ -1150,7 +1184,7 @@ private:
+     bool flg_EKF_converged, EKF_stop_flg = 0;
+     double epsi[23] = {0.001};
+ 
+-    FILE *fp;
++    FILE *fp = nullptr;
+     ofstream fout_pre, fout_out, fout_dbg;
+ };
+ 
+@@ -1179,19 +1213,25 @@ int main(int argc, char** argv)
+     if (runtime_pos_log)
+     {
+         vector<double> t, s_vec, s_vec2, s_vec3, s_vec4, s_vec5, s_vec6, s_vec7;    
+-        FILE *fp2;
+         string log_dir = root_dir + "/Log/fast_lio_time_log.csv";
+-        fp2 = fopen(log_dir.c_str(),"w");
+-        fprintf(fp2,"time_stamp, total time, scan point size, incremental time, search time, delete size, delete time, tree size st, tree size end, add point size, preprocess time\n");
+-        for (int i = 0;i<time_log_counter; i++){
+-            fprintf(fp2,"%0.8f,%0.8f,%d,%0.8f,%0.8f,%d,%0.8f,%d,%d,%d,%0.8f\n",T1[i],s_plot[i],int(s_plot2[i]),s_plot3[i],s_plot4[i],int(s_plot5[i]),s_plot6[i],int(s_plot7[i]),int(s_plot8[i]), int(s_plot10[i]), s_plot11[i]);
+-            t.push_back(T1[i]);
+-            s_vec.push_back(s_plot9[i]);
+-            s_vec2.push_back(s_plot3[i] + s_plot6[i]);
+-            s_vec3.push_back(s_plot4[i]);
+-            s_vec5.push_back(s_plot[i]);
++        FILE *fp2 = fopen(log_dir.c_str(),"w");
++        if (fp2 != nullptr)
++        {
++            fprintf(fp2,"time_stamp, total time, scan point size, incremental time, search time, delete size, delete time, tree size st, tree size end, add point size, preprocess time\n");
++            for (int i = 0;i<time_log_counter; i++){
++                fprintf(fp2,"%0.8f,%0.8f,%d,%0.8f,%0.8f,%d,%0.8f,%d,%d,%d,%0.8f\n",T1[i],s_plot[i],int(s_plot2[i]),s_plot3[i],s_plot4[i],int(s_plot5[i]),s_plot6[i],int(s_plot7[i]),int(s_plot8[i]), int(s_plot10[i]), s_plot11[i]);
++                t.push_back(T1[i]);
++                s_vec.push_back(s_plot9[i]);
++                s_vec2.push_back(s_plot3[i] + s_plot6[i]);
++                s_vec3.push_back(s_plot4[i]);
++                s_vec5.push_back(s_plot[i]);
++            }
++            fclose(fp2);
++        }
++        else
++        {
++            runtime_pos_log = false;
+         }
+-        fclose(fp2);
+     }
+ 
+     return 0;

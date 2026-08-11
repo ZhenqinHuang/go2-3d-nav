@@ -1,0 +1,78 @@
+{
+  "schema_version": 1,
+  "contract": "representative full 3D-navigation perception capture",
+  "minimum_bag_duration_s": 10.0,
+  "require_verified_metadata": true,
+  "partial_capture_warning": "A stationary raw MID360-only bag is a partial capture and cannot pass this representative full contract.",
+  "inputs": [
+    {
+      "id": "fast_lio_odom",
+      "candidates": [{"topic": "/Odometry", "type": "nav_msgs/msg/Odometry"}],
+      "min_hz": 5.0, "max_gap_s": 0.5, "max_age_s": 0.5, "min_duration_s": 9.0,
+      "frame_ids": ["camera_init"], "child_frame_ids": ["body"],
+      "qos": {"durability": ["volatile"], "reliability": ["reliable", "best_effort"]}
+    },
+    {
+      "id": "cloud_registered",
+      "candidates": [{"topic": "/cloud_registered", "type": "sensor_msgs/msg/PointCloud2"}],
+      "min_hz": 5.0, "max_gap_s": 0.5, "max_age_s": 0.5, "min_duration_s": 9.0,
+      "frame_ids": ["camera_init"],
+      "qos": {"durability": ["volatile"], "reliability": ["reliable", "best_effort"]}
+    },
+    {
+      "id": "cloud_registered_body",
+      "candidates": [{"topic": "/cloud_registered_body", "type": "sensor_msgs/msg/PointCloud2"}],
+      "min_hz": 5.0, "max_gap_s": 0.5, "max_age_s": 0.5, "min_duration_s": 9.0,
+      "frame_ids": ["body"],
+      "qos": {"durability": ["volatile"], "reliability": ["reliable", "best_effort"]}
+    },
+    {
+      "id": "tf",
+      "candidates": [{"topic": "/tf", "type": "tf2_msgs/msg/TFMessage"}],
+      "min_hz": 5.0, "max_gap_s": 0.5, "max_age_s": 0.5, "min_duration_s": 9.0,
+      "required_edge_groups": [
+        {"id": "fast_lio_pose", "alternatives": [["camera_init", "body"]]}
+      ],
+      "allow_additional_edges": true,
+      "qos": {"durability": ["volatile"], "reliability": ["reliable"]}
+    },
+    {
+      "id": "tf_static",
+      "candidates": [{"topic": "/tf_static", "type": "tf2_msgs/msg/TFMessage"}],
+      "static": true, "min_count": 1,
+      "required_edge_groups": [
+        {
+          "id": "lidar_extrinsic",
+          "alternatives": [
+            ["body", "livox_frame"], ["body", "livox_lidar"],
+            ["base_link", "livox_frame"], ["base_link", "livox_lidar"]
+          ]
+        },
+        {
+          "id": "d435_extrinsic",
+          "alternatives": [
+            ["body", "camera_link"], ["body", "d435i_link"],
+            ["base_link", "camera_link"], ["base_link", "d435i_link"]
+          ]
+        }
+      ],
+      "allow_additional_edges": true,
+      "qos": {"durability": ["transient_local"], "reliability": ["reliable"]}
+    },
+    {
+      "id": "d435_depth",
+      "candidates": [
+        {"topic": "/camera/aligned_depth_to_color/image_raw", "type": "sensor_msgs/msg/Image"},
+        {"topic": "/camera/camera/aligned_depth_to_color/image_raw", "type": "sensor_msgs/msg/Image"},
+        {"topic": "/camera/depth/image_rect_raw", "type": "sensor_msgs/msg/Image"},
+        {"topic": "/camera/camera/depth/image_rect_raw", "type": "sensor_msgs/msg/Image"},
+        {"topic": "/camera/depth/color/points", "type": "sensor_msgs/msg/PointCloud2"},
+        {"topic": "/camera/camera/depth/color/points", "type": "sensor_msgs/msg/PointCloud2"},
+        {"topic": "/camera/depth/points", "type": "sensor_msgs/msg/PointCloud2"}
+      ],
+      "min_hz": 10.0, "max_gap_s": 0.25, "max_age_s": 0.25, "min_duration_s": 9.0,
+      "frame_ids": ["camera_color_optical_frame", "camera_depth_optical_frame", "d435_depth_optical_frame"],
+      "qos": {"durability": ["volatile"], "reliability": ["best_effort", "reliable"]}
+    }
+  ]
+}

@@ -1,0 +1,2 @@
+present ec9e0bc0218b71d493f517560b27c7a98f267c18dfdc18108c770414cfb826f6 rclcpp/node_interfaces/node_graph_interface.hpp
+absent rclcpp/topic_endpoint_info.hpp

@@ -1,0 +1,4 @@
+platform aarch64
+root root 755 directory /opt/ros/foxy/lib/aarch64-linux-gnu
+root root 644 regular file /opt/ros/foxy/lib/aarch64-linux-gnu/libconsole_bridge.so.1.0
+sha256 0332014ed469b0504c2a2dd5cec26e56498f2d6f08e25ea3260ac8609eb1632d /opt/ros/foxy/lib/aarch64-linux-gnu/libconsole_bridge.so.1.0
