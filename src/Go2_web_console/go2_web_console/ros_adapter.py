@@ -235,11 +235,14 @@ class RclpyRosAdapter:
             "odometry": {"x": 0.0, "y": 0.0, "yaw": 0.0},
             "scan_frozen": True,
             "scan_healthy": False,
+            "bspline_fresh": False,
             "navigation_authorized": False,
+            "nav_publisher_count": 0,
         }
         self._node = Node("go2_console_ros_adapter")
         self._gateway_status_at = None
         self._map_to_odom_at = None
+        self._scan_status_at = None
         self._bspline_at = None
         self._published_goal_id = None
         self._published_bundle_sha = None
@@ -346,6 +349,10 @@ class RclpyRosAdapter:
                 and now - self._map_to_odom_at <= TF_STATUS_TIMEOUT_SEC
             )
             state["scan_healthy"] = bool(
+                self._scan_status_at is not None
+                and now - self._scan_status_at <= GATEWAY_STATUS_TIMEOUT_SEC
+            )
+            state["bspline_fresh"] = bool(
                 self._bspline_at is not None
                 and now - self._bspline_at <= GATEWAY_STATUS_TIMEOUT_SEC
             )
@@ -602,6 +609,9 @@ class RclpyRosAdapter:
             ack_age = status.get("last_ack_age_sec")
             if ack_age is None or isinstance(ack_age, (int, float)):
                 self._state["last_ack_age_sec"] = ack_age
+            publisher_count = status.get("nav_publisher_count")
+            if type(publisher_count) is int and publisher_count >= 0:
+                self._state["nav_publisher_count"] = publisher_count
             posture = status.get("posture")
             if isinstance(posture, str):
                 self._state["posture"] = posture
@@ -633,6 +643,7 @@ class RclpyRosAdapter:
             self._state["odometry"] = {
                 "x": float(pose.position.x),
                 "y": float(pose.position.y),
+                "z": float(pose.position.z),
                 "yaw": yaw,
             }
             self._state["velocity"] = {
@@ -651,6 +662,7 @@ class RclpyRosAdapter:
 
     def _freeze_callback(self, message) -> None:
         with self._lock:
+            self._scan_status_at = time.monotonic()
             self._scan_frozen = bool(message.data)
             self._state["scan_frozen"] = self._scan_frozen
 

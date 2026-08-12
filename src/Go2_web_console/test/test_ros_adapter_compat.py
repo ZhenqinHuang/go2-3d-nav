@@ -66,6 +66,9 @@ def make_adapter(monkeypatch, *, now=10.0, tf_at=10.0):
     )
     adapter._state = {"localization_ready": True}
     adapter._map_to_odom_at = tf_at
+    adapter._gateway_status_at = now
+    adapter._scan_status_at = None
+    adapter._bspline_at = None
     adapter._published_goal_id = None
     adapter._published_bundle_sha = None
     adapter._navigation_authorized = False
@@ -176,6 +179,25 @@ def test_adapter_has_no_nav2_action_client():
         "/navigate_through_poses",
     ):
         assert forbidden not in source
+
+
+def test_gateway_and_scan_callbacks_expose_preflight_health(monkeypatch):
+    adapter, _events = make_adapter(monkeypatch)
+    gateway = FakeString()
+    gateway.data = json.dumps(
+        {
+            "control_ready": True,
+            "gateway_link": "online",
+            "nav_publisher_count": 1,
+        }
+    )
+    adapter._gateway_status_callback(gateway)
+    adapter._freeze_callback(SimpleNamespace(data=True))
+
+    state = adapter.get_state()
+    assert state["nav_publisher_count"] == 1
+    assert state["scan_healthy"] is True
+    assert state["bspline_fresh"] is False
 
 
 def test_stale_gateway_status_fails_closed_without_mutating_live_state():
