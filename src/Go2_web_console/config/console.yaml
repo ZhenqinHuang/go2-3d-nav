@@ -7,3 +7,9 @@ console:
   session_absolute_timeout_sec: 43200.0
   control_lease_timeout_sec: 2.0
   manual_command_timeout_sec: 0.2
+
+mapping:
+  pct_scene: "Building"
+  pct_build_timeout_sec: 600.0
+  minimum_pcd_bytes: 1024
+  diagnostics_keep: 5

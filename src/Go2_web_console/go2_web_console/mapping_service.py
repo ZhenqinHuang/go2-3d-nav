@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime
+import inspect
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -12,7 +14,8 @@ import signal
 import shutil
 import subprocess
 import sys
-from typing import Optional
+import time
+from typing import Callable, Optional
 import zipfile
 
 
@@ -34,16 +37,41 @@ class MappingManager:
         map_bundle_tool: Path = Path(
             "/home/nvidia/Go2_Nav_ws/scripts/map_bundle.py"
         ),
+        pct_build_tool: Path = Path(
+            "/home/nvidia/Go2_Nav_ws/scripts/3d_nav/pct_build_tomogram.py"
+        ),
+        pct_scene: str = "Building",
+        pct_build_timeout_sec: float = 600.0,
+        minimum_pcd_bytes: int = 1024,
+        diagnostics_keep: int = 5,
+        command_runner=None,
+        clock: Callable[[], float] = time.monotonic,
+        now: Callable[[], datetime] = datetime.now,
+        navigation_start: Callable[[str], object] = lambda _bundle_id: None,
     ) -> None:
         self.maps_dir = maps_dir
         self.fastlio_config = fastlio_config
         self.runtime_dir = runtime_dir
         self.map_bundle_tool = map_bundle_tool
+        self.pct_build_tool = pct_build_tool
+        self.pct_scene = pct_scene
+        self.pct_build_timeout_sec = pct_build_timeout_sec
+        self.minimum_pcd_bytes = minimum_pcd_bytes
+        self.diagnostics_keep = diagnostics_keep
+        self._command_runner = command_runner or self._run_command
+        self._clock = clock
+        self._now = now
+        self._navigation_start = navigation_start
         self._operation_lock: Optional[asyncio.Lock] = None
         self._fastlio_process: Optional[subprocess.Popen] = None
         self._livox_process: Optional[subprocess.Popen] = None
         self._current_pcd: Optional[Path] = None
         self._started_livox = False
+        self._phase = "idle"
+        self._stage_text = "Idle"
+        self._percent = 0
+        self._phase_started_at = self._clock()
+        self._last_error: Optional[str] = None
 
     def _lock(self) -> asyncio.Lock:
         # Python 3.8 binds asyncio primitives to the current loop at creation.
@@ -105,6 +133,20 @@ class MappingManager:
             return None
         return max(candidates, key=lambda path: path.stat().st_mtime)
 
+    def _set_phase(self, phase: str, percent: int, stage_text: str) -> None:
+        self._phase = phase
+        self._percent = percent
+        self._stage_text = stage_text
+        self._phase_started_at = self._clock()
+
+    def _active_bundle(self) -> Optional[str]:
+        try:
+            payload = json.loads((self.maps_dir / "active.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return None
+        value = payload.get("active_bundle") if isinstance(payload, dict) else None
+        return value if isinstance(value, str) else None
+
     def status(self) -> dict:
         self.maps_dir.mkdir(parents=True, exist_ok=True)
         latest_pcd = self._current_pcd or self._latest_web_pcd()
@@ -138,6 +180,12 @@ class MappingManager:
             message = "等待雷达连接，开始建图时会尝试启动驱动"
 
         return {
+            "phase": self._phase,
+            "percent": self._percent,
+            "stage_text": self._stage_text,
+            "active_bundle": self._active_bundle(),
+            "elapsed_sec": max(0.0, self._clock() - self._phase_started_at),
+            "last_error": self._last_error,
             "mapping_running": mapping_running,
             "mapping_owned": mapping_running and self._current_pcd is not None,
             "lidar_running": lidar_running,
@@ -255,6 +303,41 @@ class MappingManager:
         return text
 
     @staticmethod
+    async def _run_command(arguments, *, timeout: float) -> str:
+        process = await asyncio.create_subprocess_exec(
+            *[str(value) for value in arguments],
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        try:
+            output, _ = await asyncio.wait_for(process.communicate(), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            process.kill()
+            await process.wait()
+            raise MappingError(f"Command timed out after {timeout:g} seconds") from exc
+        except asyncio.CancelledError:
+            process.kill()
+            await process.wait()
+            raise
+        result = output.decode("utf-8", errors="replace").strip()
+        if process.returncode != 0:
+            raise MappingError(f"Command failed: {result[-500:] or 'no output'}")
+        return result
+
+    async def _run_json_command(self, arguments, *, timeout: float) -> dict:
+        try:
+            output = await self._command_runner(arguments, timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            raise MappingError(f"PCT build timed out after {timeout:g} seconds") from exc
+        try:
+            result = json.loads(output)
+        except (TypeError, ValueError) as exc:
+            raise MappingError("Command returned malformed JSON") from exc
+        if not isinstance(result, dict):
+            raise MappingError("Command JSON result must be an object")
+        return result
+
+    @staticmethod
     def _stop_process_group(process: Optional[subprocess.Popen]) -> None:
         if process is None or process.poll() is not None:
             return
@@ -272,6 +355,22 @@ class MappingManager:
         self._livox_process = None
         self._started_livox = False
 
+    async def _stop_owned_mapping_process(self) -> None:
+        process = self._fastlio_process
+        if process is None:
+            return
+        self._stop_process_group(process)
+        loop = asyncio.get_running_loop()
+        try:
+            await loop.run_in_executor(None, lambda: process.wait(timeout=5.0))
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+            await loop.run_in_executor(None, process.wait)
+        self._fastlio_process = None
+
     async def start(self, *, nav_active: bool = False) -> dict:
         async with self._lock():
             if nav_active:
@@ -279,9 +378,11 @@ class MappingManager:
             if self._fastlio_running():
                 raise MappingError("检测到 FAST-LIO 已运行，请先停止现有定位或建图进程")
 
+            self._last_error = None
+            self._set_phase("starting", 5, "Starting lidar and FAST-LIO")
             self.maps_dir.mkdir(parents=True, exist_ok=True)
             self.runtime_dir.mkdir(parents=True, exist_ok=True)
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            stamp = self._now().strftime("%Y%m%d_%H%M%S")
             pcd_path = self.maps_dir / f"MID360_web_{stamp}.pcd"
             config_path = self.runtime_dir / f"mid360_web_{stamp}.yaml"
             self._write_session_config(config_path, pcd_path)
@@ -329,10 +430,13 @@ class MappingManager:
                     timeout=20.0,
                     error="FAST-LIO2 已启动，但地图保存服务未就绪",
                 )
-            except Exception:
+            except Exception as exc:
                 await self._cleanup_failed_start()
+                self._last_error = str(exc)
+                self._set_phase("error", 0, "Mapping start failed")
                 raise
 
+            self._set_phase("mapping", 10, "Mapping")
             return self.status()
 
     async def stop_and_save(self) -> dict:
@@ -359,76 +463,136 @@ class MappingManager:
                 error="未生成有效 PCD，请确认建图时 /cloud_registered 持续有数据",
             )
 
-            self._stop_process_group(self._fastlio_process)
-            await asyncio.sleep(2.0)
-            if self._fastlio_running():
-                subprocess.run(
-                    ["pkill", "-INT", "-f", r"/fastlio_mapping"],
-                    check=False,
-                )
-                await asyncio.sleep(1.0)
-            self._fastlio_process = None
+            await self._stop_owned_mapping_process()
             return self.status()
 
-    async def convert_latest(self) -> dict:
+    def _archive_failed_staging(self, staging: Path) -> None:
+        if not staging.exists():
+            return
+        diagnostics = self.runtime_dir / "map-diagnostics"
+        diagnostics.mkdir(parents=True, exist_ok=True)
+        stamp = self._now().strftime("%Y%m%d_%H%M%S")
+        destination = diagnostics / f"{staging.name}_{stamp}"
+        suffix = 1
+        while destination.exists():
+            destination = diagnostics / f"{staging.name}_{stamp}_{suffix}"
+            suffix += 1
+        shutil.move(str(staging), str(destination))
+        retained = sorted(
+            (path for path in diagnostics.iterdir() if path.is_dir()),
+            key=lambda path: path.stat().st_mtime,
+            reverse=True,
+        )
+        for expired in retained[max(1, self.diagnostics_keep) :]:
+            shutil.rmtree(expired)
+
+    async def stop_build_and_activate(self) -> dict:
         async with self._lock():
-            if self._fastlio_running():
-                raise MappingError("请先点击“停止并保存”，再生成 2D 地图")
-            pcd_path = self._current_pcd or self._latest_web_pcd()
-            if pcd_path is None or not pcd_path.is_file():
-                raise MappingError("没有可转换的网页建图 PCD")
+            process = self._fastlio_process
+            pcd_path = self._current_pcd
+            if process is None or process.poll() is not None or pcd_path is None:
+                raise MappingError("No mapping process owned by this console is running")
+
             bundle_id = pcd_path.stem
             staging = self.runtime_dir / "map-staging" / bundle_id
-            if staging.exists():
-                shutil.rmtree(staging)
-            staging.mkdir(parents=True)
-            shutil.copy2(pcd_path, staging / "MID360.pcd")
-            output_prefix = staging / "MID360_map"
-            await self._run_ros(
-                "source /opt/ros/foxy/setup.bash && "
-                "source /home/nvidia/Go2_Nav_ws/install/setup.bash && "
-                "ros2 launch pcd_to_map pcd_to_map.launch.py "
-                f"pcd_file:={pcd_path} output_path:={output_prefix}",
-                timeout=300.0,
-            )
-            pgm_path = output_prefix.with_suffix(".pgm")
-            yaml_path = output_prefix.with_suffix(".yaml")
-            if not pgm_path.is_file() or not yaml_path.is_file():
-                raise MappingError("2D 转换完成，但没有生成完整的 PGM/YAML 文件")
-            yaml_text = yaml_path.read_text(encoding="utf-8")
-            yaml_text, count = re.subn(
-                r"(?m)^\s*image\s*:.*$",
-                "image: MID360_map.pgm",
-                yaml_text,
-                count=1,
-            )
-            if count != 1:
-                raise MappingError("2D 地图 YAML 缺少 image 字段")
-            yaml_path.write_text(yaml_text, encoding="utf-8")
-            await self._run_map_bundle_tool(
-                "create-manifest", str(staging), "--bundle-id", bundle_id
-            )
-            await self._run_map_bundle_tool(
-                "promote",
-                str(staging),
-                str(self.maps_dir),
-                "--archive",
-                str(self.maps_dir / "archive"),
-            )
-            return self.status()
+            self._last_error = None
+            try:
+                self._set_phase("saving", 20, "Saving FAST-LIO point cloud")
+                output = await self._run_ros(
+                    "source /opt/ros/foxy/setup.bash && "
+                    "source /home/nvidia/ws_fastlio2/install/setup.bash && "
+                    "ros2 service call /map_save std_srvs/srv/Trigger '{}'",
+                    timeout=120.0,
+                )
+                if "success=true" not in output.replace(" ", "").lower():
+                    raise MappingError("FAST-LIO did not confirm map save")
+                await self._wait_for(
+                    lambda: pcd_path.is_file()
+                    and pcd_path.stat().st_size >= self.minimum_pcd_bytes,
+                    timeout=30.0,
+                    error=f"Saved PCD is smaller than {self.minimum_pcd_bytes} bytes",
+                )
+                await self._stop_owned_mapping_process()
 
-    async def _run_map_bundle_tool(self, *arguments: str) -> str:
-        if not self.map_bundle_tool.is_file():
-            raise MappingError(f"地图包工具不存在：{self.map_bundle_tool}")
-        process = await asyncio.create_subprocess_exec(
-            sys.executable,
-            str(self.map_bundle_tool),
-            *arguments,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        output, _ = await process.communicate()
-        text = output.decode("utf-8", errors="replace").strip()
-        if process.returncode != 0:
-            raise MappingError(f"地图包发布失败：{text[-500:]}")
-        return text
+                if staging.exists():
+                    self._archive_failed_staging(staging)
+                staging.mkdir(parents=True)
+                if not self.pct_build_tool.is_file():
+                    raise MappingError(f"PCT build tool does not exist: {self.pct_build_tool}")
+                if not self.map_bundle_tool.is_file():
+                    raise MappingError(f"Map bundle tool does not exist: {self.map_bundle_tool}")
+
+                self._set_phase("building_tomogram", 45, "Building PCT Tomogram")
+                build = await self._run_json_command(
+                    [
+                        sys.executable,
+                        self.pct_build_tool,
+                        "--pcd",
+                        pcd_path,
+                        "--scene",
+                        self.pct_scene,
+                        "--output-dir",
+                        staging,
+                        "--log",
+                        staging / "generation.log",
+                    ],
+                    timeout=self.pct_build_timeout_sec,
+                )
+                if build.get("status") != "ready":
+                    raise MappingError("PCT build did not return ready status")
+
+                self._set_phase("validating", 75, "Validating immutable 3D bundle")
+                manifest = await self._run_json_command(
+                    [
+                        sys.executable,
+                        self.map_bundle_tool,
+                        "create-3d-manifest",
+                        staging,
+                        "--bundle-id",
+                        bundle_id,
+                    ],
+                    timeout=30.0,
+                )
+                if manifest.get("bundle_id") != bundle_id:
+                    raise MappingError("3D bundle manifest has the wrong bundle ID")
+                await self._run_json_command(
+                    [sys.executable, self.map_bundle_tool, "validate-3d", staging],
+                    timeout=30.0,
+                )
+
+                self._set_phase("activating", 90, "Activating 3D bundle atomically")
+                active = await self._run_json_command(
+                    [
+                        sys.executable,
+                        self.map_bundle_tool,
+                        "promote-3d",
+                        staging,
+                        self.maps_dir,
+                    ],
+                    timeout=30.0,
+                )
+                if active.get("active_bundle") != bundle_id:
+                    raise MappingError("Promoted 3D bundle ID does not match the request")
+
+                self._set_phase("starting_navigation", 95, "Starting frozen navigation")
+                callback_result = self._navigation_start(bundle_id)
+                if inspect.isawaitable(callback_result):
+                    await callback_result
+                self._set_phase("nav_ready_pending", 100, "Navigation ready; motion frozen")
+                return self.status()
+            except asyncio.CancelledError:
+                self._archive_failed_staging(staging)
+                self._last_error = "Operation cancelled"
+                self._set_phase("cancelled", 0, "Tomogram build cancelled")
+                raise
+            except Exception as exc:
+                self._archive_failed_staging(staging)
+                self._last_error = str(exc)
+                self._set_phase("error", 0, "Tomogram build failed")
+                if isinstance(exc, MappingError):
+                    raise
+                raise MappingError(str(exc)) from exc
+
+    async def convert_latest(self) -> dict:
+        """Compatibility alias for callers migrated in Task 8."""
+        return await self.stop_build_and_activate()
