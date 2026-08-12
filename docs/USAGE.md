@@ -103,7 +103,48 @@ scripts/3d_nav/capture_stationary_full_sensors.sh --help
 
 该工具是静止采集器，检测到控制消息或运动会 fail-closed，不能用于受控运动 bag。
 
-## 7. PCT 离线验证
+## 7. MID360–D435i 无靶标外参标定
+
+采用 [`koide3/direct_visual_lidar_calibration`](https://github.com/koide3/direct_visual_lidar_calibration)。标定输入是D435i彩色图像，不是深度图：
+
+```text
+sensor_msgs/msg/PointCloud2   # MID360，必须包含有效 intensity
+sensor_msgs/msg/Image         # D435i RGB
+sensor_msgs/msg/CameraInfo    # 与RGB profile匹配的内参和畸变
+```
+
+采集要求：
+
+1. MID360和D435i刚性固定，采集期间整机静止。
+2. 每段先静止，再录10–15 s；选择有墙角、门框、桌椅边缘和丰富纹理的场景。
+3. 采集5–10段；至少2段标记为held-out，只用于验证。
+4. 原始bag只读保存，不在预处理工具中原地修改。
+5. 当前Livox采集以`CustomMsg`服务FAST-LIO2；标定前必须生成含时间和intensity语义的`PointCloud2`，不得直接把FAST注册点云冒充原始雷达帧。
+
+官方Humble镜像是AMD64，因此在x86开发机Docker/WSL中执行：
+
+```bash
+docker pull koide3/direct_visual_lidar_calibration:humble
+
+# 预处理；INPUT_BAGS和OUTPUT必须是不同目录
+docker run --rm \
+  -v "$INPUT_BAGS:/tmp/input_bags:ro" \
+  -v "$OUTPUT:/tmp/preprocessed" \
+  koide3/direct_visual_lidar_calibration:humble \
+  ros2 run direct_visual_lidar_calibration preprocess -a \
+  /tmp/input_bags /tmp/preprocessed
+```
+
+初值采用两条独立路径：
+
+- SuperGlue自动匹配 + `initial_guess_auto`；仅用于本项目非商业研究。
+- `initial_guess_manual`人工选择至少6组分散的3D–2D对应点。
+
+两条初值分别执行`calibrate`。只有结果方向、平移和旋转相互一致，并且在held-out bag上投影对齐，才写入正式TF。输出`T_lidar_camera`的定义为`p_lidar = T_lidar_camera * p_camera`；生成ROS父子TF前必须显式检查是否需要求逆。
+
+完整部署与验收步骤见[LiDAR–camera 标定实施计划](plans/2026-08-12-lidar-camera-calibration-implementation.md)。
+
+## 8. PCT 离线验证
 
 ```bash
 scripts/3d_nav/run_pct_offline.sh \
@@ -118,7 +159,7 @@ scripts/3d_nav/run_pct_offline.sh \
 
 MID360 临时场景可以显式增加 `--ground-height`，但它不是上游 Building 官方参数，结果必须标记为 provisional。
 
-## 8. SCAN 影子回放
+## 9. SCAN 影子回放
 
 ```bash
 scripts/3d_nav/run_shadow_benchmark.sh \
@@ -131,7 +172,7 @@ scripts/3d_nav/run_shadow_benchmark.sh \
 
 对同一冻结 bag 依次运行 `--run-id 1`、`2`、`3`。影子 namespace 为 `/go2_3d_shadow`，不启动 controller，不应连接任何运动执行 subscriber。
 
-## 9. Web bridge 凭据
+## 10. Web bridge 凭据
 
 公开仓库没有默认服务器地址或 token。部署时从权限受控的环境文件注入：
 
@@ -142,7 +183,7 @@ bash src/Go2_bringup/run_web_bridge.sh
 
 不要把真实值写进 shell history、launch、YAML、systemd unit 正文或日志；使用权限 `0600` 的 `EnvironmentFile` 更合适。
 
-## 10. 数据保存
+## 11. 数据保存
 
 - 先对 recorder 发 SIGINT 并等待 SQLite 正常关闭。
 - 执行 `sqlite3 <bag>.db3 'PRAGMA quick_check;'`。
