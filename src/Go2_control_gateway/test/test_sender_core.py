@@ -65,6 +65,11 @@ def mark_link_ready(core):
     assert core.handle_ack(ack_for(packet))
 
 
+def authorize_nav(core, goal_id="goal-7", bundle_sha="a" * 64, ttl_sec=0.5):
+    core.set_nav_publisher_count(1)
+    assert core.authorize_navigation(goal_id, bundle_sha, ttl_sec=ttl_sec)
+
+
 def test_process_starts_with_token_zero_and_only_emits_zero():
     sender = load_sender()
     clock = FakeClock()
@@ -93,15 +98,105 @@ def test_manual_command_flows_after_link_ack_without_arm():
     assert packet.vyaw == pytest.approx(0.035)
 
 
-def test_nav_command_flows_after_link_ack_without_arm():
+def test_nav_command_requires_goal_bundle_ttl_authorization():
     sender = load_sender()
     clock = FakeClock()
     core = make_core(sender, clock)
     mark_link_ready(core)
-    core.set_nav_active(True)
 
+    assert not core.update_nav_cmd(0.3, 0.0, 0.0)
+    authorize_nav(core, ttl_sec=0.5)
     assert core.update_nav_cmd(0.3, 0.0, 0.0)
     assert core.next_packet().vx == pytest.approx(0.3)
+
+    clock.advance(0.51)
+    assert core.selected_velocity() == (0.0, 0.0, 0.0)
+    assert core.active_source == "idle"
+
+
+def test_zero_nav_command_is_accepted_without_authorization():
+    sender = load_sender()
+    core = make_core(sender, FakeClock())
+
+    assert core.update_nav_cmd(0.0, 0.0, 0.0)
+    assert core.selected_velocity() == (0.0, 0.0, 0.0)
+
+
+def test_authorization_heartbeat_is_bound_and_reordered_values_do_not_refresh():
+    sender = load_sender()
+    clock = FakeClock()
+    core = make_core(sender, clock)
+    authorize_nav(core, ttl_sec=0.5)
+    clock.advance(0.3)
+
+    assert not core.heartbeat_navigation("old-goal", "a" * 64, ttl_sec=0.5)
+    assert not core.heartbeat_navigation("goal-7", "b" * 64, ttl_sec=0.5)
+    clock.advance(0.21)
+    assert not core.navigation_authorized
+
+
+@pytest.mark.parametrize("publisher_count", (0, 2), ids=("lost", "duplicate"))
+def test_duplicate_or_lost_nav_publisher_revokes_authorization(publisher_count):
+    sender = load_sender()
+    core = make_core(sender, FakeClock())
+    authorize_nav(core)
+    assert core.update_nav_cmd(0.2, 0.0, 0.0)
+
+    core.set_nav_publisher_count(publisher_count)
+    assert not core.navigation_authorized
+    assert core.selected_velocity() == (0.0, 0.0, 0.0)
+    assert not core.authorize_navigation("goal-7", "a" * 64, ttl_sec=0.5)
+
+
+def test_sender_restart_and_explicit_revoke_start_unauthorized():
+    sender = load_sender()
+    clock = FakeClock()
+    first = make_core(sender, clock)
+    authorize_nav(first)
+    first.revoke_navigation()
+    assert not first.navigation_authorized
+
+    restarted = make_core(sender, clock)
+    restarted.set_nav_publisher_count(1)
+    assert not restarted.navigation_authorized
+    assert not restarted.update_nav_cmd(0.2, 0.0, 0.0)
+
+
+def test_expired_navigation_never_resumes_an_old_manual_command():
+    sender = load_sender()
+    clock = FakeClock()
+    core = make_core(
+        sender, clock, ack_timeout_sec=2.0, manual_cmd_timeout_sec=1.0
+    )
+    mark_link_ready(core)
+    assert core.update_manual_cmd(0.1, 0.0, 0.0)
+    authorize_nav(core, ttl_sec=0.5)
+    assert core.update_nav_cmd(0.2, 0.0, 0.0)
+
+    clock.advance(0.51)
+    assert core.next_packet().vx == 0.0
+
+
+def test_authorization_rejects_invalid_identity_ttl_and_clears_on_ack_loss_or_estop():
+    sender = load_sender()
+    clock = FakeClock()
+    core = make_core(sender, clock, ack_timeout_sec=0.2)
+    core.set_nav_publisher_count(1)
+    assert not core.authorize_navigation("", "a" * 64, ttl_sec=0.5)
+    assert not core.authorize_navigation("goal-7", "not-a-sha", ttl_sec=0.5)
+    assert not core.authorize_navigation("goal-7", "a" * 64, ttl_sec=math.inf)
+    assert not core.authorize_navigation("goal-7", "a" * 64, ttl_sec=2.0)
+
+    mark_link_ready(core)
+    assert core.authorize_navigation("goal-7", "a" * 64, ttl_sec=0.5)
+    clock.advance(0.21)
+    core.next_packet()
+    assert not core.navigation_authorized
+
+    mark_link_ready(core)
+    assert core.authorize_navigation("goal-8", "b" * 64, ttl_sec=0.5)
+    core.request_emergency_stop()
+    assert not core.navigation_authorized
 
 
 def test_matching_locked_ack_is_required_for_link_ready():
@@ -156,7 +251,7 @@ def test_nav_cmd_timeout_stops_without_arm_state():
     clock = FakeClock()
     core = make_core(sender, clock)
     mark_link_ready(core)
-    core.set_nav_active(True)
+    authorize_nav(core)
     core.update_nav_cmd(0.3, 0.0, 0.0)
     moving = core.next_packet()
     clock.advance(0.40)
@@ -166,15 +261,17 @@ def test_nav_cmd_timeout_stops_without_arm_state():
     assert core.next_packet().vx == 0.0
 
 
-def test_manual_commands_are_rejected_while_nav_is_active():
+def test_manual_takeover_revokes_navigation_authorization():
     sender = load_sender()
     clock = FakeClock()
     core = make_core(sender, clock)
     mark_link_ready(core)
-    core.set_nav_active(True)
+    authorize_nav(core)
+    assert core.update_nav_cmd(0.2, 0.0, 0.0)
 
-    assert not core.update_manual_cmd(0.2, 0.0, 0.0)
-    assert core.next_packet().vx == 0.0
+    assert core.update_manual_cmd(0.1, 0.0, 0.0)
+    assert not core.navigation_authorized
+    assert core.next_packet().vx == pytest.approx(0.1)
 
 
 def test_manual_command_requires_fresh_heartbeat_and_idle_nav():
@@ -194,7 +291,7 @@ def test_velocity_is_finite_deadbanded_and_clamped_twice():
     clock = FakeClock()
     core = make_core(sender, clock, vyaw_smooth_alpha=1.0)
     mark_link_ready(core)
-    core.set_nav_active(True)
+    authorize_nav(core)
 
     core.update_nav_cmd(1.0, 0.5, -2.0)
     limited = core.next_packet()
@@ -226,7 +323,7 @@ def test_localization_guard_blocks_missing_stale_and_jump():
         correction_pause_delta_xy=0.5,
     )
     mark_link_ready(core)
-    core.set_nav_active(True)
+    authorize_nav(core, ttl_sec=1.0)
     core.update_nav_cmd(0.2, 0.0, 0.0)
     assert core.next_packet().vx == 0.0
 
@@ -265,7 +362,7 @@ def test_yaw_command_uses_configured_exponential_smoothing():
     clock = FakeClock()
     core = make_core(sender, clock, vyaw_smooth_alpha=0.5)
     mark_link_ready(core)
-    core.set_nav_active(True)
+    authorize_nav(core)
 
     assert core.update_nav_cmd(0.0, 0.0, 1.0)
     assert core.next_packet().vyaw == pytest.approx(0.5)
@@ -327,9 +424,6 @@ def test_estop_reset_requires_idle_nav_fresh_link_and_localization():
     )
     assert not core.request_reset_emergency_stop()
     core.update_localization(0.0, 0.0, 0.0)
-    core.set_nav_active(True)
-    assert not core.request_reset_emergency_stop()
-    core.set_nav_active(False)
     assert core.request_reset_emergency_stop()
 
 
@@ -339,9 +433,9 @@ def test_posture_commands_require_zero_speed_idle_nav_and_internal_ack():
     core = make_core(sender, clock)
     mark_link_ready(core)
 
-    core.set_nav_active(True)
+    authorize_nav(core)
     assert not core.request_posture("stand")
-    core.set_nav_active(False)
+    core.revoke_navigation()
     assert core.request_posture("stand")
     stand_packet = core.next_packet()
     assert stand_packet.flags == ControlFlags.STAND

@@ -173,6 +173,26 @@ def test_status_json_contains_ready_state_but_no_arm_or_secret():
     assert "token" not in status_text.lower()
 
 
+def test_adapter_reports_goal_bundle_and_short_authorization_ttl():
+    module = load_adapter()
+    adapter, core, _fake_socket, clock = make_adapter(module)
+    adapter.set_nav_publisher_count(1)
+
+    assert adapter.authorize_navigation("goal-7", "a" * 64, ttl_sec=0.5)
+    status = json.loads(adapter.status_json())
+    assert status["navigation_authorized"] is True
+    assert status["authorized_goal_id"] == "goal-7"
+    assert status["authorized_bundle_sha"] == "a" * 64
+    assert status["authorization_ttl_sec"] == pytest.approx(0.5)
+
+    clock.wait(0.51)
+    expired = json.loads(adapter.status_json())
+    assert expired["navigation_authorized"] is False
+    assert expired["authorized_goal_id"] is None
+    assert expired["authorized_bundle_sha"] is None
+    assert expired["authorization_ttl_sec"] == 0.0
+
+
 def test_shutdown_repeats_plain_zero_frames():
     module = load_adapter()
     adapter, _core, fake_socket, _clock = make_adapter(module)
@@ -313,4 +333,9 @@ def test_ros_node_exposes_only_gateway_backed_posture_and_estop_services():
         "/go2_cmd_vel_gateway/reset_emergency_stop",
     ):
         assert service in source
+    assert '"/go2_3d_nav/navigation_authorization"' in source
+    assert "QoSProfile(depth=1" in source
+    assert "ReliabilityPolicy.RELIABLE" in source
+    assert "GoalStatusArray" not in source
+    assert "nav_status_topic" not in source
     assert "/api/sport/request" not in source

@@ -114,9 +114,29 @@ class UdpSenderAdapter:
                 self._command_condition.notify_all()
             return accepted
 
-    def set_nav_active(self, active: bool) -> None:
+    def set_nav_publisher_count(self, count: int) -> None:
         with self._core_lock:
-            self.core.set_nav_active(active)
+            self.core.set_nav_publisher_count(count)
+
+    def authorize_navigation(
+        self, goal_id: str, bundle_sha: str, *, ttl_sec: float
+    ) -> bool:
+        with self._core_lock:
+            return self.core.authorize_navigation(
+                goal_id, bundle_sha, ttl_sec=ttl_sec
+            )
+
+    def heartbeat_navigation(
+        self, goal_id: str, bundle_sha: str, *, ttl_sec: float
+    ) -> bool:
+        with self._core_lock:
+            return self.core.heartbeat_navigation(
+                goal_id, bundle_sha, ttl_sec=ttl_sec
+            )
+
+    def revoke_navigation(self) -> None:
+        with self._core_lock:
+            self.core.revoke_navigation()
 
     def update_nav_cmd(self, vx: float, vy: float, vyaw: float) -> bool:
         with self._core_lock:
@@ -214,6 +234,7 @@ class UdpSenderAdapter:
                 ),
                 "send_hz": self.config.send_hz,
             }
+            status.update(self.core.navigation_authorization_status())
         return json.dumps(status, ensure_ascii=False, separators=(",", ":"))
 
     def shutdown(
@@ -226,6 +247,7 @@ class UdpSenderAdapter:
             return
         self._stop_event.set()
         with self._core_lock:
+            self.core.revoke_navigation()
             self.core.clear_commands()
         for index in range(max(1, int(repeat_count))):
             try:
@@ -302,12 +324,12 @@ class UdpSenderAdapter:
 
 try:
     import rclpy
-    from action_msgs.msg import GoalStatusArray
     from geometry_msgs.msg import Twist
     from nav_msgs.msg import Odometry
     from rclpy.callback_groups import ReentrantCallbackGroup
     from rclpy.executors import MultiThreadedExecutor
     from rclpy.node import Node
+    from rclpy.qos import HistoryPolicy, QoSProfile, ReliabilityPolicy
     from std_msgs.msg import String
     from std_srvs.srv import Trigger
 except ImportError:  # Allows protocol/adapter tests on a non-ROS development host.
@@ -356,10 +378,17 @@ if rclpy is not None:
                     "correction_pause_delta_yaw",
                     sender_defaults.correction_pause_delta_yaw,
                 ),
+                (
+                    "navigation_authorization_max_ttl_sec",
+                    sender_defaults.navigation_authorization_max_ttl_sec,
+                ),
                 ("cmd_vel_topic", "/cmd_vel"),
                 ("manual_cmd_vel_topic", "/go2/manual_cmd_vel"),
                 ("localization_topic", "/map_to_odom"),
-                ("nav_status_topic", "/navigate_to_pose/_action/status"),
+                (
+                    "navigation_authorization_topic",
+                    "/go2_3d_nav/navigation_authorization",
+                ),
             ):
                 self.declare_parameter(name, default)
 
@@ -397,6 +426,9 @@ if rclpy is not None:
                 correction_pause_delta_yaw=self.get_parameter(
                     "correction_pause_delta_yaw"
                 ).value,
+                navigation_authorization_max_ttl_sec=self.get_parameter(
+                    "navigation_authorization_max_ttl_sec"
+                ).value,
             )
             self._adapter = UdpSenderAdapter(
                 core=SenderCore(config=sender_config),
@@ -407,9 +439,10 @@ if rclpy is not None:
             self._status_publisher = self.create_publisher(
                 String, "/go2_cmd_vel_gateway/status", 10
             )
+            self._cmd_vel_topic = self.get_parameter("cmd_vel_topic").value
             self.create_subscription(
                 Twist,
-                self.get_parameter("cmd_vel_topic").value,
+                self._cmd_vel_topic,
                 self._nav_cmd_callback,
                 10,
                 callback_group=callback_group,
@@ -452,11 +485,14 @@ if rclpy is not None:
                 10,
                 callback_group=callback_group,
             )
+            authorization_qos = QoSProfile(depth=1)
+            authorization_qos.history = HistoryPolicy.KEEP_LAST
+            authorization_qos.reliability = ReliabilityPolicy.RELIABLE
             self.create_subscription(
-                GoalStatusArray,
-                self.get_parameter("nav_status_topic").value,
-                self._nav_status_callback,
-                10,
+                String,
+                self.get_parameter("navigation_authorization_topic").value,
+                self._navigation_authorization_callback,
+                authorization_qos,
                 callback_group=callback_group,
             )
             self.create_timer(
@@ -476,6 +512,9 @@ if rclpy is not None:
             )
 
         def _send_tick(self) -> None:
+            self._adapter.set_nav_publisher_count(
+                self.count_publishers(self._cmd_vel_topic)
+            )
             try:
                 self._adapter.send_once()
             except OSError as exc:
@@ -512,10 +551,28 @@ if rclpy is not None:
             )
             self._adapter.update_localization(position.x, position.y, yaw)
 
-        def _nav_status_callback(self, message: GoalStatusArray) -> None:
-            # ACCEPTED, EXECUTING, and CANCELING all keep manual control locked.
-            active = any(item.status in (1, 2, 3) for item in message.status_list)
-            self._adapter.set_nav_active(active)
+        def _navigation_authorization_callback(self, message: String) -> None:
+            try:
+                command = json.loads(message.data)
+                if not isinstance(command, dict):
+                    raise TypeError("navigation authorization must be a JSON object")
+                action = command.get("action")
+                if action == "revoke":
+                    self._adapter.revoke_navigation()
+                    return
+                operation = {
+                    "authorize": self._adapter.authorize_navigation,
+                    "heartbeat": self._adapter.heartbeat_navigation,
+                }.get(action)
+                if operation is None or not operation(
+                    command["goal_id"],
+                    command["bundle_sha"],
+                    ttl_sec=command["ttl_sec"],
+                ):
+                    raise ValueError("navigation authorization rejected")
+            except (KeyError, TypeError, ValueError) as exc:
+                self._adapter.revoke_navigation()
+                self.get_logger().warning(str(exc))
 
         def _stand_up_callback(self, _request, response):
             response.success = self._adapter.set_posture("stand")

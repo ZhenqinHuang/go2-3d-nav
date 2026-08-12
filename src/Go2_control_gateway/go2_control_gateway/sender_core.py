@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+import re
 import secrets
 import time
 from typing import Callable, Optional, Tuple
@@ -24,6 +25,8 @@ from .protocol import (
 
 
 Velocity = Tuple[float, float, float]
+GOAL_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}\Z")
+BUNDLE_SHA_PATTERN = re.compile(r"[0-9a-fA-F]{64}\Z")
 
 
 @dataclass(frozen=True)
@@ -41,6 +44,7 @@ class SenderConfig:
     correction_pause_sec: float = 0.8
     correction_pause_delta_xy: float = 0.5
     correction_pause_delta_yaw: float = 0.7
+    navigation_authorization_max_ttl_sec: float = 1.0
 
     def __post_init__(self) -> None:
         nonnegative = (
@@ -55,11 +59,14 @@ class SenderConfig:
             "correction_pause_sec",
             "correction_pause_delta_xy",
             "correction_pause_delta_yaw",
+            "navigation_authorization_max_ttl_sec",
         )
         for name in nonnegative:
             value = float(getattr(self, name))
             if not math.isfinite(value) or value < 0.0:
                 raise ValueError(f"{name} must be finite and nonnegative")
+        if not 0.0 < self.navigation_authorization_max_ttl_sec <= 1.0:
+            raise ValueError("navigation_authorization_max_ttl_sec must be in (0, 1]")
         if not math.isfinite(self.vyaw_smooth_alpha):
             raise ValueError("vyaw_smooth_alpha must be finite")
         if not 0.0 < self.vyaw_smooth_alpha <= 1.0:
@@ -91,12 +98,15 @@ class SenderCore:
         self._last_ack_sequence = 0
         self._last_ack_at: Optional[float] = None
 
-        self._nav_active = False
         self._nav_velocity: Velocity = (0.0, 0.0, 0.0)
         self._manual_velocity: Velocity = (0.0, 0.0, 0.0)
         self._nav_cmd_at: Optional[float] = None
         self._manual_cmd_at: Optional[float] = None
         self._last_filtered_yaw = 0.0
+        self._nav_publisher_count = 0
+        self._authorized_goal_id: Optional[str] = None
+        self._authorized_bundle_sha: Optional[str] = None
+        self._authorization_deadline = 0.0
 
         self._localization: Optional[Velocity] = None
         self._localization_at: Optional[float] = None
@@ -114,7 +124,11 @@ class SenderCore:
 
     @property
     def nav_active(self) -> bool:
-        return self._nav_active
+        return self.navigation_authorized
+
+    @property
+    def navigation_authorized(self) -> bool:
+        return self._navigation_authorized(self._clock())
 
     @property
     def estop_latched(self) -> bool:
@@ -132,11 +146,13 @@ class SenderCore:
     def active_source(self) -> str:
         if self._estop_latched:
             return "emergency_stop"
-        if self._nav_active:
+        now = self._clock()
+        selected = self._selected_velocity(now)
+        if selected == (0.0, 0.0, 0.0):
+            return "idle"
+        if self._navigation_authorized(now):
             return "navigation"
-        if self._selected_velocity(self._clock()) != (0.0, 0.0, 0.0):
-            return "manual"
-        return "idle"
+        return "manual"
 
     @property
     def localization_ready(self) -> bool:
@@ -149,15 +165,81 @@ class SenderCore:
                 return candidate
         raise RuntimeError("token source did not produce a nonzero uint64")
 
-    def set_nav_active(self, active: bool) -> None:
-        active = bool(active)
-        if active == self._nav_active:
-            return
-        self._nav_active = active
-        self.clear_commands()
+    def set_nav_publisher_count(self, count: int) -> None:
+        self._nav_publisher_count = max(0, int(count))
+        if self._nav_publisher_count != 1:
+            self.revoke_navigation()
+
+    def authorize_navigation(
+        self, goal_id: str, bundle_sha: str, *, ttl_sec: float
+    ) -> bool:
+        identity = self._valid_authorization(goal_id, bundle_sha, ttl_sec)
+        now = self._clock()
+        if identity is None or self._estop_latched or self._nav_publisher_count != 1:
+            return False
+        self._expire_navigation_authorization(now)
+        if self._authorized_goal_id is not None and identity[:2] != (
+            self._authorized_goal_id,
+            self._authorized_bundle_sha,
+        ):
+            return False
+        if self._authorized_goal_id is None:
+            self.clear_commands()
+        self._authorized_goal_id, self._authorized_bundle_sha = identity[:2]
+        self._authorization_deadline = now + identity[2]
+        return True
+
+    def heartbeat_navigation(
+        self, goal_id: str, bundle_sha: str, *, ttl_sec: float
+    ) -> bool:
+        identity = self._valid_authorization(goal_id, bundle_sha, ttl_sec)
+        now = self._clock()
+        if identity is None or not self._navigation_authorized(now):
+            return False
+        if identity[:2] != (self._authorized_goal_id, self._authorized_bundle_sha):
+            return False
+        self._authorization_deadline = now + identity[2]
+        return True
+
+    def revoke_navigation(self) -> None:
+        self._authorized_goal_id = None
+        self._authorized_bundle_sha = None
+        self._authorization_deadline = 0.0
+        self._nav_velocity = (0.0, 0.0, 0.0)
+        self._nav_cmd_at = None
+        self._last_filtered_yaw = 0.0
+
+    def navigation_authorization_status(self) -> dict:
+        now = self._clock()
+        authorized = self._navigation_authorized(now)
+        return {
+            "navigation_authorized": authorized,
+            "authorized_goal_id": self._authorized_goal_id if authorized else None,
+            "authorized_bundle_sha": self._authorized_bundle_sha if authorized else None,
+            "authorization_ttl_sec": (
+                max(0.0, self._authorization_deadline - now) if authorized else 0.0
+            ),
+            "nav_publisher_count": self._nav_publisher_count,
+        }
+
+    def selected_velocity(self) -> Velocity:
+        return self._selected_velocity(self._clock())
 
     def update_nav_cmd(self, vx: float, vy: float, vyaw: float) -> bool:
         if self._estop_latched:
+            return False
+        raw = (float(vx), float(vy), float(vyaw))
+        if not all(math.isfinite(value) for value in raw):
+            self.revoke_navigation()
+            return False
+        if self._hard_limit(*raw) == (0.0, 0.0, 0.0):
+            self._nav_velocity = (0.0, 0.0, 0.0)
+            self._nav_cmd_at = self._clock()
+            self._last_filtered_yaw = 0.0
+            return True
+        if not self.navigation_authorized:
+            self._nav_velocity = (0.0, 0.0, 0.0)
+            self._nav_cmd_at = None
             return False
         value = self._sanitize_velocity(vx, vy, vyaw)
         now = self._clock()
@@ -170,8 +252,9 @@ class SenderCore:
         return True
 
     def update_manual_cmd(self, vx: float, vy: float, vyaw: float) -> bool:
-        if self._nav_active or self._estop_latched:
+        if self._estop_latched:
             return False
+        self.revoke_navigation()
         value = self._sanitize_velocity(vx, vy, vyaw)
         now = self._clock()
         if value is None:
@@ -205,6 +288,7 @@ class SenderCore:
         return True
 
     def request_emergency_stop(self) -> bool:
+        self.revoke_navigation()
         self.clear_commands()
         self._estop_latched = True
         self._pending_command = ControlFlags.EMERGENCY_STOP
@@ -214,7 +298,7 @@ class SenderCore:
     def request_reset_emergency_stop(self) -> bool:
         if not self._estop_latched:
             return False
-        if self._nav_active or not self.control_ready or not self.localization_ready:
+        if self.nav_active or not self.control_ready or not self.localization_ready:
             return False
         self.clear_commands()
         self._pending_command = ControlFlags.RESET_ESTOP
@@ -231,7 +315,7 @@ class SenderCore:
             return False
         if (
             self._estop_latched
-            or self._nav_active
+            or self.nav_active
             or not self.control_ready
             or not self.localization_ready
             or self._pending_command != ControlFlags.NONE
@@ -256,6 +340,7 @@ class SenderCore:
         self._last_ack_sequence = ack.sequence
         if ack.flags & AckFlags.ESTOP_LATCHED or ack.fault == FaultReason.ESTOP:
             self._estop_latched = True
+            self.revoke_navigation()
 
         if ack.sdk_code != 0 or ack.fault not in (
             FaultReason.NONE,
@@ -263,6 +348,7 @@ class SenderCore:
             FaultReason.ESTOP,
         ):
             self._last_ack_at = None
+            self.revoke_navigation()
             self.clear_commands()
             return True
 
@@ -322,12 +408,13 @@ class SenderCore:
             and now - self._last_ack_at > self.config.ack_timeout_sec
         ):
             self._last_ack_at = None
+            self.revoke_navigation()
             self.clear_commands()
 
     def _selected_velocity(self, now: float) -> Velocity:
         if not self._localization_allows_motion(now):
             return (0.0, 0.0, 0.0)
-        if self._nav_active:
+        if self._navigation_authorized(now):
             if (
                 self._nav_cmd_at is None
                 or now - self._nav_cmd_at > self.config.nav_cmd_timeout_sec
@@ -340,6 +427,34 @@ class SenderCore:
         ):
             return (0.0, 0.0, 0.0)
         return self._manual_velocity
+
+    def _navigation_authorized(self, now: float) -> bool:
+        self._expire_navigation_authorization(now)
+        return (
+            self._authorized_goal_id is not None
+            and self._authorized_bundle_sha is not None
+            and self._nav_publisher_count == 1
+        )
+
+    def _expire_navigation_authorization(self, now: float) -> None:
+        if self._authorized_goal_id is not None and now >= self._authorization_deadline:
+            self.revoke_navigation()
+
+    def _valid_authorization(self, goal_id, bundle_sha, ttl_sec):
+        goal_id = str(goal_id)
+        bundle_sha = str(bundle_sha).lower()
+        try:
+            ttl_sec = float(ttl_sec)
+        except (TypeError, ValueError):
+            return None
+        if (
+            GOAL_ID_PATTERN.fullmatch(goal_id) is None
+            or BUNDLE_SHA_PATTERN.fullmatch(bundle_sha) is None
+            or not math.isfinite(ttl_sec)
+            or not 0.0 < ttl_sec <= self.config.navigation_authorization_max_ttl_sec
+        ):
+            return None
+        return goal_id, bundle_sha, ttl_sec
 
     def _localization_allows_motion(self, now: float) -> bool:
         if not self.config.localization_guard_enabled:

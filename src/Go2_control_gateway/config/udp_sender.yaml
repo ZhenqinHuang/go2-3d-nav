@@ -10,7 +10,7 @@ go2_cmd_vel_udp_sender:
     cmd_vel_topic: "/cmd_vel"
     manual_cmd_vel_topic: "/go2/manual_cmd_vel"
     localization_topic: "/map_to_odom"
-    nav_status_topic: "/navigate_to_pose/_action/status"
+    navigation_authorization_topic: "/go2_3d_nav/navigation_authorization"
 
     max_vx: 0.6
     max_vy: 0.0
@@ -25,3 +25,4 @@ go2_cmd_vel_udp_sender:
     correction_pause_sec: 0.8
     correction_pause_delta_xy: 0.5
     correction_pause_delta_yaw: 0.7
+    navigation_authorization_max_ttl_sec: 1.0
