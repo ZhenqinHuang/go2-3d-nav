@@ -1,203 +1,110 @@
-"""Lifecycle management for FAST-LIO localization and Nav2."""
+"""Hash-bound PCT planning and SCAN execution coordinator."""
 
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
-import shlex
+import secrets
 import signal
 import subprocess
-from typing import Optional
+import sys
+import time
+from typing import Callable, Optional
+
+
+PHASES = (
+    "IDLE",
+    "STARTING_3D_STACK",
+    "NAV_READY",
+    "PREVIEWING",
+    "GOAL_DRAFT",
+    "NAVIGATING",
+    "ARRIVED",
+    "CANCELLING",
+    "SAFE_STOP",
+    "FAULT",
+)
+SHA_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 
 
 class NavigationError(RuntimeError):
-    """The localization or Nav2 stack could not be operated safely."""
+    """A three-dimensional navigation operation failed closed."""
+
+    def __init__(self, message: str, *, code: str = "navigation_error") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class _UnavailableRosAdapter:
+    def get_state(self):
+        return {}
+
+    def revoke_navigation(self):
+        return None
+
+    def set_scan_frozen(self, _frozen):
+        return False
+
+    def manual_command(self, _vx, _vy, _vyaw):
+        return False
 
 
 class NavigationManager:
-    """Own only the localization/Nav2 processes started by the Web console.
+    """Coordinate one active PCT bundle and one frozen-by-default SCAN stack."""
 
-    Livox and the UDP motion sender are long-running services on the Jetson.  This
-    manager verifies them as prerequisites, but deliberately never starts, stops,
-    or kills either one.
-    """
-
-    PROCESS_ORDER = ("fastlio", "odom_bridge", "localization", "pc2scan", "nav2")
-    CHECK_ORDER = (
-        "livox",
-        "motion_gateway",
-        "cloud_registered",
-        "odom",
-        "scan",
-        "tf",
-        "nav2_lifecycle",
-        "navigate_to_pose",
-        "initial_pose",
-    )
-    CHECK_LABELS = {
-        "livox": "Livox MID360S",
-        "motion_gateway": "运动网关",
-        "cloud_registered": "/cloud_registered",
-        "odom": "/odom",
-        "scan": "/scan",
-        "tf": "TF map → odom → base_link",
-        "nav2_lifecycle": "Nav2 lifecycle",
-        "navigate_to_pose": "/navigate_to_pose action",
-        "initial_pose": "人工重定位",
-    }
-    # Keep navigation speed controls aligned with the manual-control panel and
-    # the cmd_vel bridge.  Go2 is a quadruped: commands below its gait-start
-    # threshold can leave DWB believing it is accelerating while it stays put.
-    DEFAULT_LINEAR_SPEED = 0.25
-    DEFAULT_ANGULAR_SPEED = 0.60
-    MIN_LINEAR_SPEED = 0.05
-    MAX_LINEAR_SPEED = 0.60
-    MIN_ANGULAR_SPEED = 0.10
-    MAX_ANGULAR_SPEED = 1.40
-    EXTERNAL_PROCESS_PATTERNS = {
-        "FAST-LIO": r"/laser_mapping",
-        "FAST-LIO Web": r"/fastlio_mapping",
-        "里程计桥": r"odom_tf_bridge_node",
-        "定位地图发布": r"/pcd_publisher",
-        "全局定位": r"/global_localization",
-        "定位 TF 融合": r"/transform_fusion",
-        "点云过滤": r"/cloud_filter_node",
-        "LaserScan 转换": r"/pointcloud_to_laserscan_node",
-        "Nav2 map_server": r"/nav2_map_server/map_server",
-        "Nav2 planner_server": r"/nav2_planner/planner_server",
-        "Nav2 controller_server": r"/nav2_controller/controller_server",
-        "Nav2 bt_navigator": r"/nav2_bt_navigator/bt_navigator",
-        "Nav2 lifecycle manager": r"/nav2_lifecycle_manager/lifecycle_manager",
-    }
+    PROCESS_ORDER = ("localization", "scan")
+    SCAN_TIMEOUT_SEC = 1.0
+    ACK_TIMEOUT_SEC = 1.0
+    PREVIEW_TTL_SEC = 15.0
 
     def __init__(
         self,
         *,
         maps_dir: Path = Path("/home/nvidia/Go2_Nav_ws/maps"),
-        fastlio_config: Path = Path(
-            "/home/nvidia/ws_fastlio2/src/FAST_LIO_ROS2/config/mid360.yaml"
-        ),
-        controller_config: Path = Path(
-            "/home/nvidia/Go2_Nav_ws/install/go2_nav2/share/"
-            "go2_nav2/config/controller_server.yaml"
-        ),
         runtime_dir: Path = Path("/home/nvidia/.local/state/go2-console/navigation"),
-        speed_file: Optional[Path] = None,
+        pct_plan_tool: Path = Path(
+            "/home/nvidia/Go2_Nav_ws/scripts/3d_nav/pct_plan_route.py"
+        ),
+        ros_adapter=None,
+        planner=None,
+        lease_check: Callable[[], bool] = lambda: False,
+        clock: Callable[[], float] = time.monotonic,
+        planner_timeout_sec: float = 30.0,
+        process_launcher=None,
     ) -> None:
-        self.maps_dir = maps_dir
-        self.fastlio_config = fastlio_config
-        self.controller_config = controller_config
-        self.runtime_dir = runtime_dir
-        self.speed_file = speed_file or (runtime_dir / "speed.json")
+        self.maps_dir = Path(maps_dir)
+        self.runtime_dir = Path(runtime_dir)
+        self.pct_plan_tool = Path(pct_plan_tool)
+        self.ros = ros_adapter or _UnavailableRosAdapter()
+        self._planner = planner or self._default_planner
+        self._lease_check = lease_check
+        self._clock = clock
+        self.planner_timeout_sec = float(planner_timeout_sec)
+        self._process_launcher = process_launcher or self._launch
         self._operation_lock: Optional[asyncio.Lock] = None
         self._processes: dict[str, subprocess.Popen] = {}
-        self._phase = "idle"
-        self._selected_map: Optional[Path] = None
-        self._selected_pcd: Optional[Path] = None
+        self._phase = "IDLE"
+        self._generation = 0
+        self._bundle_id: Optional[str] = None
+        self._bundle_sha: Optional[str] = None
+        self._bundle_root: Optional[Path] = None
+        self._localized_bundle_sha: Optional[str] = None
+        self._scan_healthy_at: Optional[float] = None
+        self._preview: Optional[dict] = None
+        self._goal_id: Optional[str] = None
         self._last_error: Optional[str] = None
-        self._checks = {name: False for name in self.CHECK_ORDER}
-        self._localized = False
-        self._speed = self._load_speed()
-
-    @classmethod
-    def _validated_speed(cls, linear: float, angular: float) -> dict[str, float]:
-        try:
-            linear = float(linear)
-            angular = float(angular)
-        except (TypeError, ValueError) as exc:
-            raise NavigationError("导航速度必须是数值") from exc
-        if not math.isfinite(linear) or not math.isfinite(angular):
-            raise NavigationError("导航速度必须是有限数值")
-        if not cls.MIN_LINEAR_SPEED <= linear <= cls.MAX_LINEAR_SPEED:
-            raise NavigationError(
-                f"前进速度必须在 {cls.MIN_LINEAR_SPEED:.2f}–{cls.MAX_LINEAR_SPEED:.2f} m/s"
-            )
-        if not cls.MIN_ANGULAR_SPEED <= angular <= cls.MAX_ANGULAR_SPEED:
-            raise NavigationError(
-                f"转向速度必须在 {cls.MIN_ANGULAR_SPEED:.2f}–{cls.MAX_ANGULAR_SPEED:.2f} rad/s"
-            )
-        return {"linear": round(linear, 3), "angular": round(angular, 3)}
-
-    def _load_speed(self) -> dict[str, float]:
-        try:
-            data = json.loads(self.speed_file.read_text(encoding="utf-8"))
-            return self._validated_speed(data["linear"], data["angular"])
-        except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError, NavigationError):
-            return {
-                "linear": self.DEFAULT_LINEAR_SPEED,
-                "angular": self.DEFAULT_ANGULAR_SPEED,
-            }
-
-    def _persist_speed(self) -> None:
-        self.speed_file.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.speed_file.with_suffix(".tmp")
-        temporary.write_text(
-            json.dumps(self._speed, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        temporary.replace(self.speed_file)
-
-    def speed(self) -> dict:
-        return {
-            **self._speed,
-            "limits": {
-                "linear_min": self.MIN_LINEAR_SPEED,
-                "linear_max": self.MAX_LINEAR_SPEED,
-                "angular_min": self.MIN_ANGULAR_SPEED,
-                "angular_max": self.MAX_ANGULAR_SPEED,
-            },
-        }
-
-    async def set_speed(self, linear: float, angular: float) -> dict:
-        async with self._lock():
-            if self._processes:
-                raise NavigationError("请先停止定位与导航系统，再调整导航速度")
-            self._speed = self._validated_speed(linear, angular)
-            self._persist_speed()
-            return self.speed()
+        if not math.isfinite(self.planner_timeout_sec) or self.planner_timeout_sec <= 0:
+            raise ValueError("planner_timeout_sec must be finite and positive")
 
     def _lock(self) -> asyncio.Lock:
         if self._operation_lock is None:
             self._operation_lock = asyncio.Lock()
         return self._operation_lock
-
-    @staticmethod
-    def _process_running(pattern: str) -> bool:
-        result = subprocess.run(
-            ["pgrep", "-f", pattern],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        return result.returncode == 0
-
-    def _livox_running(self) -> bool:
-        return self._process_running(r"/livox_ros_driver2_node")
-
-    @staticmethod
-    def _motion_gateway_active() -> bool:
-        result = subprocess.run(
-            ["systemctl", "is-active", "--quiet", "go2-motion-sender.service"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
-        return result.returncode == 0
-
-    def _external_processes(self) -> list[str]:
-        if self._processes:
-            return []
-        return [
-            label
-            for label, pattern in self.EXTERNAL_PROCESS_PATTERNS.items()
-            if self._process_running(pattern)
-        ]
 
     @staticmethod
     def _ros_prefix() -> str:
@@ -209,461 +116,516 @@ class NavigationManager:
             "source /home/nvidia/Go2_Nav_ws/install/setup.bash"
         )
 
-    @classmethod
-    def _run_ros_check(cls, command: str, *, timeout: float = 8.0) -> bool:
-        try:
-            result = subprocess.run(
-                ["/bin/bash", "-lc", f"{cls._ros_prefix()} && {command}"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                check=False,
-                timeout=timeout,
-                text=True,
-            )
-        except (OSError, subprocess.TimeoutExpired):
-            return False
-        return result.returncode == 0
-
-    @classmethod
-    def _ros_graph_has(cls, kind: str, name: str) -> bool:
-        quoted = shlex.quote(name)
-        return cls._run_ros_check(
-            f"ros2 {kind} list | grep -Fxq -- {quoted}", timeout=6.0
-        )
-
-    @classmethod
-    def _tf_available(cls) -> bool:
-        return cls._run_ros_check(
-            "timeout 5s ros2 run tf2_ros tf2_echo map base_link "
-            "2>/dev/null | grep -qi translation",
-            timeout=7.0,
-        )
-
-    @classmethod
-    def _nav2_lifecycle_active(cls) -> bool:
-        nodes = (
-            "/map_server",
-            "/planner_server",
-            "/controller_server",
-            "/recoveries_server",
-            "/bt_navigator",
-            "/waypoint_follower",
-        )
-        quoted_nodes = " ".join(shlex.quote(node) for node in nodes)
-        return cls._run_ros_check(
-            "for node in "
-            f"{quoted_nodes}; do "
-            "ros2 lifecycle get \"$node\" 2>/dev/null | grep -qi 'active' || exit 1; "
-            "done",
-            timeout=18.0,
-        )
-
-    @classmethod
-    def _navigate_action_available(cls) -> bool:
-        return cls._ros_graph_has("action", "/navigate_to_pose")
-
-    def _write_controller_config(self) -> Path:
-        try:
-            rendered = self.controller_config.read_text(encoding="utf-8")
-        except OSError as exc:
-            raise NavigationError(
-                f"Nav2 控制器配置不可读：{self.controller_config}"
-            ) from exc
-        replacements = {
-            "max_vel_x": self._speed["linear"],
-            "max_speed_xy": self._speed["linear"],
-            "max_vel_theta": self._speed["angular"],
-            "acc_lim_x": 1.2,
-            "decel_lim_x": -1.5,
-            "acc_lim_theta": 2.5,
-            "decel_lim_theta": -2.5,
-        }
-        for name, value in replacements.items():
-            pattern = rf"^(\s*{re.escape(name)}:\s*).*$"
-            rendered, count = re.subn(
-                pattern,
-                lambda match, replacement=value: f"{match.group(1)}{replacement}",
-                rendered,
-                count=1,
-                flags=re.MULTILINE,
-            )
-            if count != 1:
-                raise NavigationError(f"Nav2 控制器配置缺少参数：{name}")
+    def _launch(self, name: str, command: str):
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
-        target = self.runtime_dir / "controller_server.web.yaml"
-        temporary = target.with_suffix(".tmp")
-        temporary.write_text(rendered, encoding="utf-8")
-        temporary.replace(target)
-        return target
-
-    def _resolve_map_pair(self, map_name: str) -> tuple[Path, Path]:
-        if str(map_name) != "MID360_map.yaml":
-            raise NavigationError("请选择已验证的活动地图 MID360_map.yaml")
-
-        maps_root = self.maps_dir.resolve()
-        yaml_path = (maps_root / "MID360_map.yaml").resolve()
-        pcd_path = (maps_root / "MID360.pcd").resolve()
-        for path in (yaml_path, pcd_path):
-            try:
-                path.relative_to(maps_root)
-            except ValueError as exc:
-                raise NavigationError("地图路径超出允许目录") from exc
-            if not path.is_file() or path.stat().st_size <= 0:
-                raise NavigationError(f"地图配对文件不存在：{path.name}")
-
-        if yaml_path.stat().st_size > 128 * 1024:
-            raise NavigationError("地图 YAML 文件过大")
-        yaml_content = yaml_path.read_text(encoding="utf-8")
-        image_match = re.search(r"(?m)^\s*image\s*:\s*(.+?)\s*$", yaml_content)
-        if image_match is None:
-            raise NavigationError("地图 YAML 缺少 image 字段")
-        image_value = image_match.group(1).strip().strip("\"'")
-        image_path = Path(image_value)
-        if not image_path.is_absolute():
-            image_path = yaml_path.parent / image_path
-        image_path = image_path.resolve()
-        try:
-            image_path.relative_to(maps_root)
-        except ValueError as exc:
-            raise NavigationError("地图图像路径超出允许目录") from exc
-        if image_path.suffix.lower() != ".pgm" or not image_path.is_file():
-            raise NavigationError("地图对应的 PGM 文件不存在")
-        self._validate_map_manifest(maps_root)
-        return yaml_path, pcd_path
-
-    @staticmethod
-    def _validate_map_manifest(maps_root: Path) -> None:
-        manifest_path = maps_root / "map_manifest.yaml"
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-            raise NavigationError("活动地图缺少有效的 map_manifest.yaml") from exc
-        names = ("MID360.pcd", "MID360_map.pgm", "MID360_map.yaml")
-        records = manifest.get("files")
-        if manifest.get("schema_version") != 1 or not isinstance(records, dict):
-            raise NavigationError("活动地图 manifest 格式无效")
-        for name in names:
-            path = maps_root / name
-            record = records.get(name)
-            if not path.is_file() or not isinstance(record, dict):
-                raise NavigationError(f"活动地图配对文件不存在：{name}")
-            digest_builder = hashlib.sha256()
-            with path.open("rb") as stream:
-                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest_builder.update(chunk)
-            digest = digest_builder.hexdigest()
-            if (
-                record.get("bytes") != path.stat().st_size
-                or record.get("sha256") != digest
-            ):
-                raise NavigationError(f"活动地图完整性校验失败：{name}")
-
-    def available_maps(self) -> list[dict]:
-        self.maps_dir.mkdir(parents=True, exist_ok=True)
-        pairs = []
-        candidates = [self.maps_dir / "MID360_map.yaml"]
-        for yaml_path in candidates:
-            try:
-                resolved_yaml, pcd_path = self._resolve_map_pair(yaml_path.name)
-            except NavigationError:
-                continue
-            pairs.append(
-                {
-                    "map_name": resolved_yaml.name,
-                    "pcd_name": pcd_path.name,
-                    "modified": datetime.fromtimestamp(
-                        max(resolved_yaml.stat().st_mtime, pcd_path.stat().st_mtime)
-                    ).isoformat(timespec="seconds"),
-                }
-            )
-        return pairs
-
-    def _launch(self, name: str, command: str, stamp: str) -> subprocess.Popen:
-        self.runtime_dir.mkdir(parents=True, exist_ok=True)
-        log_path = self.runtime_dir / f"{stamp}_{name}.log"
-        with log_path.open("ab", buffering=0) as log_file:
-            process = subprocess.Popen(
+        log_path = self.runtime_dir / f"{name}.log"
+        with log_path.open("ab", buffering=0) as log:
+            return subprocess.Popen(
                 ["/bin/bash", "-lc", command],
                 stdin=subprocess.DEVNULL,
-                stdout=log_file,
+                stdout=log,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
-        self._processes[name] = process
-        return process
 
-    async def _wait_for(
-        self,
-        predicate,
-        *,
-        timeout: float,
-        error: str,
-        interval: float = 0.5,
-    ) -> None:
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
-        while loop.time() < deadline:
-            if await loop.run_in_executor(None, predicate):
-                return
-            await asyncio.sleep(interval)
-        raise NavigationError(error)
+    def _active_bundle(self, expected_id: Optional[str] = None) -> dict:
+        try:
+            active = json.loads(
+                (self.maps_dir / "active.json").read_text(encoding="utf-8")
+            )
+            bundle_id = active["active_bundle"]
+            if not isinstance(bundle_id, str) or not bundle_id:
+                raise ValueError
+            if expected_id is not None and bundle_id != expected_id:
+                raise ValueError
+            root = (self.maps_dir / "bundles" / bundle_id).resolve(strict=True)
+            root.relative_to((self.maps_dir / "bundles").resolve(strict=True))
+            manifest_path = root / "bundle_manifest.json"
+            manifest_bytes = manifest_path.read_bytes()
+            manifest = json.loads(manifest_bytes)
+            if manifest.get("schema_version") != 2 or manifest.get("bundle_id") != bundle_id:
+                raise ValueError
+            if not (root / "MID360.pcd").is_file():
+                raise ValueError
+        except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise NavigationError(
+                "The active three-dimensional map bundle is invalid",
+                code="map_invalid",
+            ) from exc
+        metadata = {}
+        try:
+            metadata = json.loads(
+                (root / "tomogram_metadata.json").read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError, TypeError):
+            pass
+        return {
+            "id": bundle_id,
+            "root": root,
+            "sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+            "metadata": metadata,
+        }
 
-    def _command(self, ros_command: str) -> str:
-        return f"{self._ros_prefix()} && exec {ros_command}"
+    def _active_bundle_unchanged(self) -> bool:
+        try:
+            active = self._active_bundle(self._bundle_id)
+        except NavigationError:
+            return False
+        return active["sha256"] == self._bundle_sha
 
-    async def start(self, map_name: str) -> dict:
+    async def start(self, active_bundle: str) -> dict:
         async with self._lock():
             if self._processes:
-                raise NavigationError("定位与导航系统已启动，请勿重复启动")
-            yaml_path, pcd_path = self._resolve_map_pair(map_name)
-            if not self.fastlio_config.is_file():
-                raise NavigationError(f"FAST-LIO 配置不存在：{self.fastlio_config}")
-            if not self._livox_running():
-                raise NavigationError("Livox MID360S 未运行，请先恢复雷达驱动")
-            if not self._motion_gateway_active():
-                raise NavigationError(
-                    "go2-motion-sender.service 未运行，请先恢复运动网关"
-                )
-            conflicts = self._external_processes()
-            if conflicts:
-                raise NavigationError(
-                    "检测到非 Web 管理的定位/Nav2 进程：" + "、".join(conflicts)
-                )
-
-            self._selected_map = yaml_path
-            self._selected_pcd = pcd_path
+                raise NavigationError("The three-dimensional stack is already running")
+            bundle = self._active_bundle(active_bundle)
+            self._generation += 1
+            self._phase = "STARTING_3D_STACK"
+            self._bundle_id = bundle["id"]
+            self._bundle_sha = bundle["sha256"]
+            self._bundle_root = bundle["root"]
+            self._localized_bundle_sha = None
+            self._scan_healthy_at = None
+            self._preview = None
+            self._goal_id = None
             self._last_error = None
-            self._phase = "starting"
-            self._localized = False
-            self._checks = {name: False for name in self.CHECK_ORDER}
-            self._checks["livox"] = True
-            self._checks["motion_gateway"] = True
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-
-            fastlio_config_dir = shlex.quote(str(self.fastlio_config.parent))
-            fastlio_config_name = shlex.quote(self.fastlio_config.name)
-            controller_config = self._write_controller_config()
+            self._request_zero_motion()
+            prefix = self._ros_prefix()
+            commands = {
+                "localization": (
+                    f"{prefix} && exec ros2 launch fast_lio_localization_ros2 "
+                    "localize_go2.launch.py "
+                    f"map:={bundle['root'] / 'MID360.pcd'} rviz:=false"
+                ),
+                "scan": (
+                    f"{prefix} && exec ros2 launch go2_3d_nav_bringup "
+                    "scan_navigation.launch.py production_mode:=true start_frozen:=true"
+                ),
+            }
             try:
-                self._launch(
-                    "fastlio",
-                    self._command(
-                        "ros2 launch fast_lio mapping.launch.py "
-                        f"config_path:={fastlio_config_dir} "
-                        f"config_file:={fastlio_config_name} rviz:=false"
-                    ),
-                    stamp,
-                )
-                await self._wait_for(
-                    lambda: self._ros_graph_has("topic", "/cloud_registered"),
-                    timeout=30.0,
-                    error="FAST-LIO 已启动，但 /cloud_registered 未就绪",
-                )
-                await self._wait_for(
-                    lambda: self._ros_graph_has("topic", "/cloud_registered_body"),
-                    timeout=15.0,
-                    error="FAST-LIO 缺少 /cloud_registered_body",
-                )
-                self._checks["cloud_registered"] = True
-
-                self._launch(
-                    "odom_bridge",
-                    self._command(
-                        "ros2 launch odom_tf_bridge odom_bridge.launch.py "
-                        "base_frame:=base_link"
-                    ),
-                    stamp,
-                )
-                await self._wait_for(
-                    lambda: self._ros_graph_has("topic", "/odom"),
-                    timeout=20.0,
-                    error="里程计桥已启动，但 /odom 未就绪",
-                )
-                self._checks["odom"] = True
-
-                self._launch(
-                    "localization",
-                    self._command(
-                        "ros2 launch fast_lio_localization_ros2 "
-                        "localize_go2.launch.py "
-                        f"map:={shlex.quote(str(pcd_path))} rviz:=false"
-                    ),
-                    stamp,
-                )
-                await self._wait_for(
-                    lambda: self._ros_graph_has("topic", "/map_to_odom"),
-                    timeout=40.0,
-                    error="FAST-LIO 定位已启动，但 /map_to_odom 未就绪",
-                )
-
-                self._launch(
-                    "pc2scan",
-                    self._command("ros2 launch go2_pc2scan pc2scan.launch.py"),
-                    stamp,
-                )
-                await self._wait_for(
-                    lambda: self._ros_graph_has("topic", "/scan"),
-                    timeout=20.0,
-                    error="点云转 LaserScan 已启动，但 /scan 未就绪",
-                )
-                self._checks["scan"] = True
-                await self._wait_for(
-                    self._tf_available,
-                    timeout=30.0,
-                    error="TF 链 map → odom → base_link 未就绪",
-                    interval=1.0,
-                )
-                self._checks["tf"] = True
-
-                self._launch(
-                    "nav2",
-                    self._command(
-                        "ros2 launch go2_nav2 nav2_bringup.launch.py "
-                        f"map:={shlex.quote(str(yaml_path))} "
-                        "use_sim_time:=false use_rviz:=false controller:=dwb "
-                        "controller_params_file:="
-                        f"{shlex.quote(str(controller_config))}"
-                    ),
-                    stamp,
-                )
-                await self._wait_for(
-                    self._nav2_lifecycle_active,
-                    timeout=60.0,
-                    error="Nav2 节点已启动，但 lifecycle 未全部进入 active",
-                    interval=1.0,
-                )
-                self._checks["nav2_lifecycle"] = True
-                await self._wait_for(
-                    self._navigate_action_available,
-                    timeout=20.0,
-                    error="Nav2 已激活，但 /navigate_to_pose action 不可用",
-                    interval=1.0,
-                )
-                self._checks["navigate_to_pose"] = True
-                self._phase = "awaiting_localization"
-                return self.status()
+                for name in self.PROCESS_ORDER:
+                    self._processes[name] = self._process_launcher(name, commands[name])
             except Exception as exc:
                 await self._terminate_owned()
-                self._phase = "error"
-                self._last_error = str(exc)
-                if isinstance(exc, NavigationError):
-                    raise
-                raise NavigationError(f"启动定位与导航失败：{exc}") from exc
+                self._enter_safe("FAULT", str(exc))
+                raise NavigationError(
+                    "Failed to start the three-dimensional stack", code="stack_start_failed"
+                ) from exc
+            return self.status()
+
+    def mark_localized(self, bundle_sha: str) -> dict:
+        if bundle_sha != self._bundle_sha or not self._active_bundle_unchanged():
+            self._enter_safe("SAFE_STOP", "Active map changed during localization")
+            raise NavigationError("Localization belongs to another map", code="map_changed")
+        self._localized_bundle_sha = bundle_sha
+        self._refresh_ready_phase()
+        return self.status()
+
+    def mark_scan_healthy(self) -> dict:
+        self._scan_healthy_at = self._clock()
+        self._refresh_ready_phase()
+        return self.status()
+
+    def mark_localization_lost(self) -> dict:
+        self._localized_bundle_sha = None
+        self._enter_safe("SAFE_STOP", "Localization became stale")
+        return self.status()
+
+    def mark_scan_stale(self) -> dict:
+        self._scan_healthy_at = None
+        self._enter_safe("SAFE_STOP", "SCAN telemetry became stale")
+        return self.status()
+
+    def invalidate_active_bundle(self) -> dict:
+        self._bundle_sha = None
+        self._enter_safe("SAFE_STOP", "Active map changed")
+        return self.status()
+
+    def invalidate_state(self) -> dict:
+        self._enter_safe("SAFE_STOP", "Navigation state changed")
+        return self.status()
+
+    def _refresh_ready_phase(self) -> None:
+        if (
+            self._phase == "STARTING_3D_STACK"
+            and self._localized_bundle_sha == self._bundle_sha
+            and self._scan_is_fresh()
+            and self._all_processes_running()
+        ):
+            self._phase = "NAV_READY"
+
+    def _scan_is_fresh(self) -> bool:
+        return bool(
+            self._scan_healthy_at is not None
+            and self._clock() - self._scan_healthy_at <= self.SCAN_TIMEOUT_SEC
+        )
+
+    def _all_processes_running(self) -> bool:
+        return bool(self._processes) and all(
+            process.poll() is None for process in self._processes.values()
+        )
 
     @staticmethod
-    def _signal_process_group(process: subprocess.Popen, sig: int) -> None:
+    def _finite_target(target) -> list[float]:
+        if (
+            not isinstance(target, (list, tuple))
+            or len(target) != 3
+            or not all(
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(value)
+                for value in target
+            )
+        ):
+            raise NavigationError(
+                "Goal must contain finite x, y and z coordinates", code="invalid_goal"
+            )
+        return [float(value) for value in target]
+
+    def _motion_gate_reason(self) -> Optional[tuple[str, str]]:
+        if not self._lease_check():
+            return "control_lease_required", "A current control lease is required"
+        state = self.ros.get_state()
+        if state.get("estop_latched") is True:
+            return "estop_latched", "Emergency stop is latched"
+        if state.get("gateway_link") != "online" or state.get("control_ready") is not True:
+            return "stale_ack", "Motion gateway acknowledgement is stale"
+        ack_age = state.get("last_ack_age_sec")
+        if not isinstance(ack_age, (int, float)) or ack_age > self.ACK_TIMEOUT_SEC:
+            return "stale_ack", "Motion gateway acknowledgement is stale"
+        if (
+            self._localized_bundle_sha != self._bundle_sha
+            or state.get("localization_ready") is not True
+            or state.get("tf_ready") is not True
+        ):
+            return "localization_stale", "Localization or transform is stale"
+        if not self._scan_is_fresh() or state.get("scan_healthy") is not True:
+            return "scan_stale", "SCAN telemetry is stale"
+        if not self._active_bundle_unchanged():
+            return "map_changed", "Active map bundle changed"
+        if state.get("nav_publisher_count") != 1:
+            return "duplicate_cmd_vel_publisher", "Navigation velocity publisher is not unique"
+        velocity = state.get("velocity")
+        if not isinstance(velocity, dict) or any(
+            not isinstance(velocity.get(name), (int, float))
+            or not math.isfinite(velocity[name])
+            or abs(velocity[name]) > 1e-4
+            for name in ("vx", "vy", "vyaw")
+        ):
+            return "robot_not_stopped", "Robot velocity is not zero"
+        return None
+
+    def _require_motion_gate(self) -> None:
+        reason = self._motion_gate_reason()
+        if reason is not None:
+            raise NavigationError(reason[1], code=reason[0])
+
+    def require_ready(self) -> None:
+        if self._phase not in {"NAV_READY", "GOAL_DRAFT"}:
+            raise NavigationError("Three-dimensional navigation is not ready", code="navigation_not_ready")
+        self._require_motion_gate()
+
+    def require_stack_ready(self) -> None:
+        if self._phase not in {"NAV_READY", "GOAL_DRAFT", "NAVIGATING", "ARRIVED"}:
+            raise NavigationError("Three-dimensional stack is not ready", code="navigation_not_ready")
+
+    async def preview_goal(self, target) -> dict:
+        target = self._finite_target(target)
+        async with self._lock():
+            self.require_ready()
+            generation = self._generation
+            bundle = self._active_bundle(self._bundle_id)
+            state = self.ros.get_state()
+            odometry = state.get("odometry") or {}
+            start = [
+                float(odometry.get("x", 0.0)),
+                float(odometry.get("y", 0.0)),
+                float(odometry.get("z", target[2])),
+            ]
+            self.ros.revoke_navigation()
+            self.ros.set_scan_frozen(True)
+            self._phase = "PREVIEWING"
+        try:
+            result = await asyncio.wait_for(
+                self._planner(start, target, bundle), timeout=self.planner_timeout_sec
+            )
+        except asyncio.TimeoutError as exc:
+            async with self._lock():
+                if self._generation == generation:
+                    self._phase = "NAV_READY"
+            raise NavigationError("PCT route planning timed out", code="pct_timeout") from exc
+        except NavigationError:
+            async with self._lock():
+                if self._generation == generation:
+                    self._phase = "NAV_READY"
+            raise
+        except Exception as exc:
+            async with self._lock():
+                if self._generation == generation:
+                    self._phase = "NAV_READY"
+            raise NavigationError("PCT route planning failed", code="pct_failed") from exc
+
+        async with self._lock():
+            gate_failure = self._motion_gate_reason()
+            if self._generation != generation or gate_failure is not None:
+                if gate_failure is not None and self._phase == "PREVIEWING":
+                    self._enter_safe("SAFE_STOP", gate_failure[1])
+                return {
+                    "phase": self._phase,
+                    "valid": False,
+                    "code": "preview_invalidated",
+                    "route": result.get("route") if isinstance(result, dict) else None,
+                }
+            if not isinstance(result, dict) or result.get("bundle_sha256") != self._bundle_sha:
+                self._phase = "NAV_READY"
+                raise NavigationError("PCT result map does not match", code="map_changed")
+            if result.get("status") == "unreachable":
+                self._phase = "NAV_READY"
+                raise NavigationError("PCT could not reach this goal", code="goal_unreachable")
+            route = result.get("route")
+            if not self._valid_route(route):
+                self._phase = "NAV_READY"
+                raise NavigationError("PCT returned an invalid route", code="invalid_route")
+            route_id = secrets.token_hex(16)
+            self._preview = {
+                "route_id": route_id,
+                "route_sha256": route["sha256"],
+                "bundle_sha256": self._bundle_sha,
+                "target": target,
+                "points": route["points"],
+                "generation": generation,
+                "expires_at": self._clock() + self.PREVIEW_TTL_SEC,
+            }
+            self._phase = "GOAL_DRAFT"
+            return {
+                "phase": self._phase,
+                "valid": True,
+                **self._preview,
+                "expires_in_sec": self.PREVIEW_TTL_SEC,
+            }
+
+    @staticmethod
+    def _valid_route(route) -> bool:
+        return bool(
+            isinstance(route, dict)
+            and isinstance(route.get("sha256"), str)
+            and SHA_PATTERN.fullmatch(route["sha256"]) is not None
+            and isinstance(route.get("points"), list)
+            and len(route["points"]) >= 2
+            and all(
+                isinstance(point, list)
+                and len(point) == 3
+                and all(
+                    isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                    and math.isfinite(value)
+                    for value in point
+                )
+                for point in route["points"]
+            )
+        )
+
+    async def confirm_goal(
+        self, route_id: str, route_sha256: str, bundle_sha256: str
+    ) -> dict:
+        async with self._lock():
+            preview = self._preview
+            if (
+                self._phase != "GOAL_DRAFT"
+                or preview is None
+                or self._clock() >= preview["expires_at"]
+                or (route_id, route_sha256, bundle_sha256)
+                != (
+                    preview["route_id"],
+                    preview["route_sha256"],
+                    preview["bundle_sha256"],
+                )
+            ):
+                self._enter_safe("SAFE_STOP", "Preview confirmation is stale")
+                raise NavigationError("Preview confirmation is stale", code="stale_preview")
+            self._require_motion_gate()
+            generation = self._generation
+            self._phase = "CONFIRMING"
+            await asyncio.sleep(0)
+            try:
+                self._require_motion_gate()
+                if generation != self._generation:
+                    raise NavigationError("Navigation state changed", code="state_changed")
+                goal_id = f"goal-{secrets.token_hex(12)}"
+                self.ros.set_scan_frozen(True)
+                if not self.ros.publish_pct_path(
+                    goal_id, preview["points"], preview["bundle_sha256"]
+                ):
+                    raise NavigationError("Failed to publish PCT route", code="path_publish_failed")
+                if not self.ros.authorize_navigation(goal_id, preview["bundle_sha256"]):
+                    raise NavigationError("Sender rejected navigation authorization", code="authorization_failed")
+                if generation != self._generation or self._motion_gate_reason() is not None:
+                    raise NavigationError("Navigation state changed", code="state_changed")
+                if not self.ros.set_scan_frozen(False):
+                    raise NavigationError("SCAN could not be unfrozen", code="scan_unfreeze_failed")
+            except NavigationError as exc:
+                self._enter_safe("SAFE_STOP", str(exc))
+                raise
+            self._goal_id = goal_id
+            self._preview = None
+            self._phase = "NAVIGATING"
+            return {
+                "phase": self._phase,
+                "goal_id": goal_id,
+                "route_sha256": route_sha256,
+                "bundle_sha256": bundle_sha256,
+            }
+
+    def refresh_navigation_authorization(self) -> bool:
+        if self._phase != "NAVIGATING" or self._goal_id is None or self._bundle_sha is None:
+            return False
+        if not self.ros.heartbeat_navigation(self._goal_id, self._bundle_sha):
+            self._enter_safe("SAFE_STOP", "Navigation authorization heartbeat failed")
+            return False
+        return True
+
+    def mark_arrived(self, goal_id: str) -> dict:
+        if self._phase != "NAVIGATING" or goal_id != self._goal_id:
+            raise NavigationError("Arrival belongs to a stale goal", code="stale_goal")
+        self._enter_safe("ARRIVED", None)
+        return self.status()
+
+    async def cancel(self) -> dict:
+        async with self._lock():
+            self._phase = "CANCELLING"
+            self._invalidate_operation()
+            self._request_zero_motion()
+            if self._all_processes_running() and self._localized_bundle_sha == self._bundle_sha:
+                self._phase = "NAV_READY"
+            else:
+                self._phase = "SAFE_STOP"
+            return self.status()
+
+    def manual_takeover(self) -> dict:
+        self._enter_safe("SAFE_STOP", "Manual control took over")
+        return self.status()
+
+    async def stop(self) -> dict:
+        async with self._lock():
+            self._phase = "CANCELLING"
+            self._invalidate_operation()
+            self._request_zero_motion()
+            await self._terminate_owned()
+            self._phase = "IDLE"
+            self._bundle_id = None
+            self._bundle_sha = None
+            self._bundle_root = None
+            self._localized_bundle_sha = None
+            self._scan_healthy_at = None
+            self._last_error = None
+            return self.status()
+
+    def _invalidate_operation(self) -> None:
+        self._generation += 1
+        self._preview = None
+        self._goal_id = None
+
+    def _request_zero_motion(self) -> None:
+        self.ros.revoke_navigation()
+        self.ros.set_scan_frozen(True)
+        self.ros.manual_command(0.0, 0.0, 0.0)
+
+    def _enter_safe(self, phase: str, error: Optional[str]) -> None:
+        self._invalidate_operation()
+        self._request_zero_motion()
+        self._phase = phase
+        self._last_error = error
+
+    async def _terminate_owned(self) -> None:
+        processes = list(reversed(list(self._processes.values())))
+        for process in processes:
+            self._signal_process(process, signal.SIGINT)
+        deadline = asyncio.get_running_loop().time() + 5.0
+        while any(process.poll() is None for process in processes):
+            if asyncio.get_running_loop().time() >= deadline:
+                break
+            await asyncio.sleep(0.1)
+        for process in processes:
+            self._signal_process(process, signal.SIGKILL)
+        self._processes.clear()
+
+    @staticmethod
+    def _signal_process(process, sig: int) -> None:
         if process.poll() is not None:
             return
         try:
             os.killpg(process.pid, sig)
-        except (ProcessLookupError, PermissionError):
-            return
-
-    async def _terminate_owned(self) -> None:
-        processes = [
-            self._processes[name]
-            for name in reversed(self.PROCESS_ORDER)
-            if name in self._processes
-        ]
-        for process in processes:
-            self._signal_process_group(process, signal.SIGINT)
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + 5.0
-        while loop.time() < deadline and any(
-            process.poll() is None for process in processes
-        ):
-            await asyncio.sleep(0.2)
-        for process in processes:
-            self._signal_process_group(process, signal.SIGKILL)
-        self._processes.clear()
-
-    async def stop(self) -> dict:
-        async with self._lock():
-            self._phase = "stopping"
-            await self._terminate_owned()
-            self._phase = "idle"
-            self._last_error = None
-            self._localized = False
-            self._checks = {name: False for name in self.CHECK_ORDER}
-            self._checks["livox"] = self._livox_running()
-            self._checks["motion_gateway"] = self._motion_gateway_active()
-            return self.status()
-
-    def require_stack_ready(self) -> None:
-        status = self.status()
-        if status["stack_ready"]:
-            return
-        raise NavigationError(f"定位与 Nav2 尚未完成启动：{status['message']}")
-
-    def mark_localized(self) -> dict:
-        self.require_stack_ready()
-        self._localized = True
-        self._checks["initial_pose"] = True
-        self._phase = "ready"
-        return self.status()
-
-    def require_ready(self) -> None:
-        status = self.status()
-        if status["ready"]:
-            return
-        missing = [
-            self.CHECK_LABELS[name]
-            for name in self.CHECK_ORDER
-            if not status["checks"].get(name, False)
-        ]
-        detail = "、".join(missing) if missing else status["message"]
-        raise NavigationError(f"定位与导航系统未就绪：{detail}")
+        except (OSError, ProcessLookupError, PermissionError):
+            pass
 
     def status(self) -> dict:
-        self._checks["livox"] = self._livox_running()
-        self._checks["motion_gateway"] = self._motion_gateway_active()
-        dead = [
-            name
-            for name, process in self._processes.items()
-            if process.poll() is not None
-        ]
-        if dead and self._phase in {"starting", "awaiting_localization", "ready"}:
-            self._phase = "error"
-            self._last_error = "进程异常退出：" + "、".join(dead)
-        process_state = {
-            name: bool(
-                name in self._processes and self._processes[name].poll() is None
-            )
+        dead = [name for name, process in self._processes.items() if process.poll() is not None]
+        if dead and self._phase not in {"IDLE", "FAULT"}:
+            self._enter_safe("FAULT", "Owned process exited: " + ", ".join(dead))
+        processes = {
+            name: bool(name in self._processes and self._processes[name].poll() is None)
             for name in self.PROCESS_ORDER
         }
-        running = any(process_state.values())
-        stack_checks = all(
-            value for name, value in self._checks.items() if name != "initial_pose"
-        )
-        stack_ready = (
-            self._phase in {"awaiting_localization", "ready"}
-            and stack_checks
-            and all(process_state.values())
-        )
-        ready = stack_ready and self._localized and self._checks["initial_pose"]
-        if ready:
-            message = "重定位已确认，可以发送导航目标"
-        elif stack_ready:
-            message = "定位与 Nav2 已启动，请先在地图上执行人工重定位"
-        elif self._phase == "starting":
-            message = "正在启动定位与 Nav2，请等待就绪检查"
-        elif self._phase == "stopping":
-            message = "正在停止定位与 Nav2"
-        elif self._last_error:
-            message = self._last_error
-        else:
-            message = "请选择配对地图并启动定位与导航"
         return {
             "phase": self._phase,
-            "running": running,
-            "ready": ready,
-            "stack_ready": stack_ready,
-            "localized": self._localized,
-            "selected_map": self._selected_map.name if self._selected_map else None,
-            "selected_pcd": self._selected_pcd.name if self._selected_pcd else None,
-            "checks": dict(self._checks),
-            "processes": process_state,
-            "available_maps": self.available_maps(),
-            "speed": self.speed(),
-            "message": message,
+            "running": any(processes.values()),
+            "ready": self._phase in {"NAV_READY", "GOAL_DRAFT"},
+            "stack_ready": self._phase not in {"IDLE", "STARTING_3D_STACK", "FAULT"},
+            "localized": self._localized_bundle_sha == self._bundle_sha and self._bundle_sha is not None,
+            "scan_healthy": self._scan_is_fresh(),
+            "active_bundle": self._bundle_id,
+            "bundle_sha256": self._bundle_sha,
+            "route_id": self._preview["route_id"] if self._preview else None,
+            "goal_id": self._goal_id,
+            "processes": processes,
             "last_error": self._last_error,
         }
+
+    async def _default_planner(self, start, target, bundle) -> dict:
+        if not self.pct_plan_tool.is_file():
+            raise NavigationError("PCT route tool is missing", code="pct_unavailable")
+        metadata = bundle.get("metadata") or {}
+        h0 = float(metadata.get("slice_h0", 0.0))
+        dh = float(metadata.get("slice_dh", 1.0))
+        if not math.isfinite(dh) or dh <= 0:
+            raise NavigationError("Tomogram layer metadata is invalid", code="map_invalid")
+        start_layer = max(0, round((start[2] - h0) / dh))
+        goal_layer = max(0, round((target[2] - h0) / dh))
+        scratch = self.runtime_dir / "routes"
+        scratch.mkdir(parents=True, exist_ok=True)
+        token = secrets.token_hex(12)
+        output = scratch / f"{token}.json"
+        log = scratch / f"{token}.log"
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            str(self.pct_plan_tool),
+            "--bundle",
+            str(bundle["root"]),
+            "--bundle-sha256",
+            bundle["sha256"],
+            "--start",
+            str(start[0]),
+            str(start[1]),
+            "--goal",
+            str(target[0]),
+            str(target[1]),
+            "--start-layer",
+            str(start_layer),
+            "--goal-layer",
+            str(goal_layer),
+            "--output",
+            str(output),
+            "--log",
+            str(log),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await process.communicate()
+        if process.returncode != 0:
+            raise NavigationError(
+                stdout.decode("utf-8", errors="replace")[-500:] or "PCT planning failed",
+                code="pct_failed",
+            )
+        try:
+            return json.loads(output.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError) as exc:
+            raise NavigationError("PCT returned malformed output", code="pct_failed") from exc

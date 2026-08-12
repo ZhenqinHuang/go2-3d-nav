@@ -3,7 +3,6 @@ import hashlib
 import json
 from pathlib import Path
 import sys
-import time
 
 import pytest
 
@@ -15,6 +14,17 @@ from go2_web_console.navigation_service import (  # noqa: E402
     NavigationError,
     NavigationManager,
 )
+
+
+class FakeClock:
+    def __init__(self):
+        self.value = 10.0
+
+    def __call__(self):
+        return self.value
+
+    def advance(self, seconds):
+        self.value += seconds
 
 
 class FakeProcess:
@@ -29,241 +39,374 @@ class FakeProcess:
         return self.returncode
 
 
-def manager_for(tmp_path):
-    config = tmp_path / "mid360.yaml"
-    config.write_text("/**:\n  ros__parameters: {}\n", encoding="utf-8")
-    controller = tmp_path / "controller_server.yaml"
-    controller.write_text(
-        "controller_server:\n"
-        "  ros__parameters:\n"
-        "    FollowPath:\n"
-        "      max_vel_x: 0.60\n"
-        "      max_speed_xy: 0.60\n"
-        "      max_vel_theta: 1.40\n"
-        "      acc_lim_x: 1.20\n"
-        "      decel_lim_x: -1.50\n"
-        "      acc_lim_theta: 2.50\n"
-        "      decel_lim_theta: -2.50\n",
-        encoding="utf-8",
-    )
-    return NavigationManager(
-        maps_dir=tmp_path / "maps",
-        fastlio_config=config,
-        controller_config=controller,
-        runtime_dir=tmp_path / "runtime",
-    )
-
-
-def add_map_pair(manager, stamp="20260803_142003"):
-    manager.maps_dir.mkdir(parents=True, exist_ok=True)
-    pcd = manager.maps_dir / "MID360.pcd"
-    pgm = manager.maps_dir / "MID360_map.pgm"
-    yaml = manager.maps_dir / "MID360_map.yaml"
-    pcd.write_bytes(b"pcd")
-    pgm.write_bytes(b"P5\n1 1\n255\n\xfe")
-    yaml.write_text(f"image: {pgm.name}\nresolution: 0.05\n", encoding="utf-8")
-    files = {}
-    for path in (pcd, pgm, yaml):
-        files[path.name] = {
-            "bytes": path.stat().st_size,
-            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+class FakeRos:
+    def __init__(self):
+        self.state = {
+            "control_ready": True,
+            "gateway_link": "online",
+            "last_ack_age_sec": 0.05,
+            "estop_latched": False,
+            "localization_ready": True,
+            "tf_ready": True,
+            "scan_healthy": True,
+            "nav_publisher_count": 1,
+            "velocity": {"vx": 0.0, "vy": 0.0, "vyaw": 0.0},
         }
-    (manager.maps_dir / "map_manifest.yaml").write_text(
-        json.dumps(
-            {
-                "schema_version": 1,
-                "bundle_id": f"MID360-{stamp}",
-                "files": files,
-            }
-        ),
-        encoding="utf-8",
-    )
-    return yaml, pcd
+        self.events = []
+        self.frozen = True
+        self.navigation_authorized = False
+        self.published_path = None
+        self.authorization_ok = True
 
+    def get_state(self):
+        return dict(self.state)
 
-def test_available_maps_only_returns_complete_safe_pairs(tmp_path):
-    manager = manager_for(tmp_path)
-    yaml, pcd = add_map_pair(manager)
-    assert manager.available_maps() == [
-        {
-            "map_name": yaml.name,
-            "pcd_name": pcd.name,
-            "modified": manager.available_maps()[0]["modified"],
-        }
-    ]
-
-
-def test_map_pair_rejects_missing_pcd_and_unsafe_name(tmp_path):
-    manager = manager_for(tmp_path)
-    manager.maps_dir.mkdir()
-    name = "MID360_map.yaml"
-    (manager.maps_dir / name).write_text("image: map.pgm\n", encoding="utf-8")
-    (manager.maps_dir / "map.pgm").write_bytes(b"pgm")
-
-    with pytest.raises(NavigationError, match="配对文件"):
-        manager._resolve_map_pair(name)
-    with pytest.raises(NavigationError, match="活动地图"):
-        manager._resolve_map_pair("../map.yaml")
-
-
-def test_wait_for_does_not_block_event_loop(tmp_path):
-    manager = manager_for(tmp_path)
-
-    def slow_ready_check():
-        time.sleep(0.2)
+    def publish_pct_path(self, goal_id, points, bundle_sha):
+        self.events.append(("path", goal_id, bundle_sha))
+        self.published_path = type(
+            "PublishedPath", (), {"goal_id": goal_id, "points": points}
+        )()
         return True
 
-    async def scenario():
-        waiter = asyncio.create_task(
-            manager._wait_for(slow_ready_check, timeout=1.0, error="not ready")
+    def authorize_navigation(self, goal_id, bundle_sha):
+        self.events.append(("authorize", goal_id, bundle_sha))
+        self.navigation_authorized = self.authorization_ok
+        return self.authorization_ok
+
+    def heartbeat_navigation(self, goal_id, bundle_sha):
+        self.events.append(("heartbeat", goal_id, bundle_sha))
+        return self.authorization_ok
+
+    def revoke_navigation(self):
+        self.events.append(("revoke",))
+        self.navigation_authorized = False
+
+    def set_scan_frozen(self, frozen):
+        self.events.append(("freeze", bool(frozen)))
+        self.frozen = bool(frozen)
+        return not (not frozen and not self.navigation_authorized)
+
+    def manual_command(self, vx, vy, vyaw):
+        self.events.append(("zero", vx, vy, vyaw))
+        return True
+
+
+def create_bundle(tmp_path, bundle_id="site-001"):
+    maps = tmp_path / "maps"
+    root = maps / "bundles" / bundle_id
+    root.mkdir(parents=True)
+    (root / "MID360.pcd").write_bytes(b"pcd")
+    manifest = root / "bundle_manifest.json"
+    manifest.write_text(
+        json.dumps({"schema_version": 2, "bundle_id": bundle_id}),
+        encoding="utf-8",
+    )
+    digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    (maps / "active.json").write_text(
+        json.dumps({"active_bundle": bundle_id}), encoding="utf-8"
+    )
+    return maps, digest
+
+
+async def reachable_planner(start, target, bundle):
+    return {
+        "status": "reachable",
+        "bundle_sha256": bundle["sha256"],
+        "route": {
+            "points": [list(start), list(target)],
+            "sha256": "c" * 64,
+        },
+    }
+
+
+def manager_for(tmp_path, *, planner=reachable_planner, lease=True, timeout=0.1):
+    maps, digest = create_bundle(tmp_path)
+    ros = FakeRos()
+    clock = FakeClock()
+    lease_state = [lease]
+    manager = NavigationManager(
+        maps_dir=maps,
+        runtime_dir=tmp_path / "runtime",
+        ros_adapter=ros,
+        planner=planner,
+        lease_check=lambda: lease_state[0],
+        clock=clock,
+        planner_timeout_sec=timeout,
+        process_launcher=lambda name, command: FakeProcess(),
+    )
+    return manager, ros, clock, lease_state, digest
+
+
+def ready_manager(tmp_path, **kwargs):
+    manager, ros, clock, lease, digest = manager_for(tmp_path, **kwargs)
+    asyncio.run(manager.start(active_bundle="site-001"))
+    manager.mark_localized(digest)
+    manager.mark_scan_healthy()
+    assert manager.status()["phase"] == "NAV_READY"
+    return manager, ros, clock, lease, digest
+
+
+def test_happy_path_is_frozen_until_exact_preview_confirmation(tmp_path):
+    manager, ros, _clock, _lease, digest = manager_for(tmp_path)
+    assert manager.status()["phase"] == "IDLE"
+
+    started = asyncio.run(manager.start(active_bundle="site-001"))
+    assert started["phase"] == "STARTING_3D_STACK"
+    assert set(started["processes"]) == {"localization", "scan"}
+    manager.mark_localized(digest)
+    manager.mark_scan_healthy()
+    assert manager.status()["phase"] == "NAV_READY"
+
+    preview = asyncio.run(manager.preview_goal([1.0, 2.0, 0.5]))
+    assert preview["phase"] == "GOAL_DRAFT"
+    assert preview["route_sha256"] == "c" * 64
+    assert ros.frozen and not ros.navigation_authorized
+    assert ros.published_path is None
+
+    goal = asyncio.run(
+        manager.confirm_goal(
+            preview["route_id"], preview["route_sha256"], preview["bundle_sha256"]
         )
+    )
+    assert goal["phase"] == "NAVIGATING"
+    assert ros.published_path.goal_id == goal["goal_id"]
+    assert ros.navigation_authorized and not ros.frozen
+
+    arrived = manager.mark_arrived(goal["goal_id"])
+    assert arrived["phase"] == "ARRIVED"
+    assert ros.frozen and not ros.navigation_authorized
+
+
+@pytest.mark.parametrize(
+    "mutation,code",
+    [
+        (lambda ros, lease: lease.__setitem__(0, False), "control_lease_required"),
+        (lambda ros, lease: ros.state.__setitem__("estop_latched", True), "estop_latched"),
+        (lambda ros, lease: ros.state.__setitem__("last_ack_age_sec", 2.0), "stale_ack"),
+        (lambda ros, lease: ros.state.__setitem__("tf_ready", False), "localization_stale"),
+        (lambda ros, lease: ros.state.__setitem__("nav_publisher_count", 2), "duplicate_cmd_vel_publisher"),
+        (lambda ros, lease: ros.state["velocity"].__setitem__("vx", 0.1), "robot_not_stopped"),
+    ],
+)
+def test_preview_rejects_failed_motion_gate(tmp_path, mutation, code):
+    manager, ros, _clock, lease, _digest = ready_manager(tmp_path)
+    mutation(ros, lease)
+
+    with pytest.raises(NavigationError) as captured:
+        asyncio.run(manager.preview_goal([1.0, 2.0, 0.5]))
+
+    assert captured.value.code == code
+    assert ros.frozen and not ros.navigation_authorized
+
+
+def test_wrong_map_sha_and_stale_scan_never_reach_nav_ready(tmp_path):
+    manager, _ros, _clock, _lease, _digest = manager_for(tmp_path / "wrong-map")
+    asyncio.run(manager.start(active_bundle="site-001"))
+
+    with pytest.raises(NavigationError) as captured:
+        manager.mark_localized("b" * 64)
+    assert captured.value.code == "map_changed"
+
+    manager, _ros, clock, _lease, _digest = ready_manager(tmp_path / "stale-scan")
+    clock.advance(1.01)
+    with pytest.raises(NavigationError) as captured:
+        asyncio.run(manager.preview_goal([1.0, 2.0, 0.5]))
+    assert captured.value.code == "scan_stale"
+
+
+def test_pct_timeout_and_unreachable_leave_navigation_frozen(tmp_path):
+    async def slow(*_args):
         await asyncio.sleep(0.05)
-        assert not waiter.done()
-        await asyncio.wait_for(waiter, timeout=1.0)
+
+    manager, ros, _clock, _lease, _digest = ready_manager(
+        tmp_path / "timeout", planner=slow, timeout=0.01
+    )
+    with pytest.raises(NavigationError) as captured:
+        asyncio.run(manager.preview_goal([1.0, 2.0, 0.5]))
+    assert captured.value.code == "pct_timeout"
+    assert manager.status()["phase"] == "NAV_READY"
+    assert ros.frozen and not ros.navigation_authorized
+
+    async def unreachable(_start, _target, bundle):
+        return {"status": "unreachable", "bundle_sha256": bundle["sha256"], "route": None}
+
+    manager, ros, _clock, _lease, _digest = ready_manager(
+        tmp_path / "unreachable", planner=unreachable
+    )
+    with pytest.raises(NavigationError) as captured:
+        asyncio.run(manager.preview_goal([1.0, 2.0, 0.5]))
+    assert captured.value.code == "goal_unreachable"
+    assert ros.published_path is None
+
+
+def test_late_plan_after_cancel_is_visible_but_never_executable(tmp_path):
+    release = asyncio.Event()
+
+    async def controlled(start, target, bundle):
+        await release.wait()
+        return await reachable_planner(start, target, bundle)
+
+    async def scenario():
+        manager, ros, _clock, _lease, digest = manager_for(tmp_path, planner=controlled)
+        await manager.start(active_bundle="site-001")
+        manager.mark_localized(digest)
+        manager.mark_scan_healthy()
+        pending = asyncio.create_task(manager.preview_goal([1.0, 2.0, 0.5]))
+        await asyncio.sleep(0)
+        assert manager.status()["phase"] == "PREVIEWING"
+        await manager.cancel()
+        release.set()
+        result = await pending
+        assert result["valid"] is False
+        assert result["code"] == "preview_invalidated"
+        assert ros.published_path is None
+        assert ros.frozen and not ros.navigation_authorized
 
     asyncio.run(scenario())
 
 
-def test_start_owns_only_localization_and_nav2_processes(tmp_path, monkeypatch):
-    manager = manager_for(tmp_path)
-    yaml, _pcd = add_map_pair(manager)
-    commands = {}
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        lambda manager, ros, lease: lease.__setitem__(0, False),
+        lambda manager, ros, lease: ros.state.__setitem__("estop_latched", True),
+        lambda manager, ros, lease: ros.state.__setitem__("control_ready", False),
+        lambda manager, ros, lease: manager.mark_localization_lost(),
+        lambda manager, ros, lease: manager.mark_scan_stale(),
+        lambda manager, ros, lease: manager.invalidate_active_bundle(),
+        lambda manager, ros, lease: manager.invalidate_state(),
+    ],
+)
+def test_state_change_during_preview_invalidates_late_result(tmp_path, mutation):
+    release = asyncio.Event()
 
-    monkeypatch.setattr(manager, "_livox_running", lambda: True)
-    monkeypatch.setattr(manager, "_motion_gateway_active", lambda: True)
-    monkeypatch.setattr(manager, "_external_processes", lambda: [])
-    monkeypatch.setattr(manager, "_ros_graph_has", lambda _kind, _name: True)
-    monkeypatch.setattr(manager, "_tf_available", lambda: True)
-    monkeypatch.setattr(manager, "_nav2_lifecycle_active", lambda: True)
-    monkeypatch.setattr(manager, "_navigate_action_available", lambda: True)
+    async def controlled(start, target, bundle):
+        await release.wait()
+        return await reachable_planner(start, target, bundle)
 
-    def launch(name, command, _stamp):
-        commands[name] = command
-        process = FakeProcess()
-        manager._processes[name] = process
-        return process
+    async def scenario():
+        manager, ros, _clock, lease, digest = manager_for(tmp_path, planner=controlled)
+        await manager.start(active_bundle="site-001")
+        manager.mark_localized(digest)
+        manager.mark_scan_healthy()
+        pending = asyncio.create_task(manager.preview_goal([1.0, 2.0, 0.5]))
+        await asyncio.sleep(0)
+        mutation(manager, ros, lease)
+        release.set()
+        result = await pending
+        assert result["valid"] is False
+        assert manager.status()["phase"] == "SAFE_STOP"
+        assert ros.published_path is None
+        assert ros.frozen and not ros.navigation_authorized
 
-    monkeypatch.setattr(manager, "_launch", launch)
-
-    result = asyncio.run(manager.start(yaml.name))
-
-    assert result["stack_ready"] is True
-    assert result["ready"] is False
-    assert result["phase"] == "awaiting_localization"
-    assert set(commands) == set(manager.PROCESS_ORDER)
-    combined = "\n".join(commands.values())
-    assert "livox_ros_driver2" not in combined
-    assert "udp_sender.launch.py" not in combined
-    assert "go2-motion-sender" not in combined
-    assert str(yaml) in commands["nav2"]
-    assert str(_pcd) in commands["localization"]
-
-
-def test_start_refuses_missing_long_running_prerequisite(tmp_path, monkeypatch):
-    manager = manager_for(tmp_path)
-    yaml, _pcd = add_map_pair(manager)
-    monkeypatch.setattr(manager, "_livox_running", lambda: False)
-
-    with pytest.raises(NavigationError, match="Livox"):
-        asyncio.run(manager.start(yaml.name))
-
-    assert manager._processes == {}
+    asyncio.run(scenario())
 
 
-def test_speed_defaults_are_safe_and_persist_between_managers(tmp_path):
-    manager = manager_for(tmp_path)
-
-    assert manager.speed()["linear"] == 0.25
-    assert manager.speed()["angular"] == 0.60
-    asyncio.run(manager.set_speed(0.18, 0.40))
-
-    restored = manager_for(tmp_path)
-    assert restored.speed()["linear"] == 0.18
-    assert restored.speed()["angular"] == 0.40
+def _replace_active_bundle(manager, _ros, _lease):
+    (manager.maps_dir / "active.json").write_text(
+        json.dumps({"active_bundle": "other-site"}), encoding="utf-8"
+    )
 
 
 @pytest.mark.parametrize(
-    "linear,angular",
-    [(0.0, 0.3), (0.61, 0.3), (0.1, 0.09), (0.1, 1.41), (float("nan"), 0.3)],
+    "mutation,code",
+    [
+        (lambda manager, ros, lease: lease.__setitem__(0, False), "control_lease_required"),
+        (lambda manager, ros, lease: ros.state.__setitem__("estop_latched", True), "estop_latched"),
+        (lambda manager, ros, lease: ros.state.__setitem__("control_ready", False), "stale_ack"),
+        (lambda manager, ros, lease: manager.mark_localization_lost(), "localization_stale"),
+        (lambda manager, ros, lease: manager.mark_scan_stale(), "scan_stale"),
+        (_replace_active_bundle, "map_changed"),
+        (lambda manager, ros, lease: manager.invalidate_state(), "state_changed"),
+    ],
 )
-def test_speed_rejects_values_outside_safe_bounds(tmp_path, linear, angular):
-    manager = manager_for(tmp_path)
+def test_confirmation_race_revokes_and_remains_zero(tmp_path, mutation, code):
+    async def scenario():
+        manager, ros, _clock, lease, digest = manager_for(tmp_path)
+        await manager.start(active_bundle="site-001")
+        manager.mark_localized(digest)
+        manager.mark_scan_healthy()
+        preview = await manager.preview_goal([1.0, 2.0, 0.5])
+        pending = asyncio.create_task(
+            manager.confirm_goal(
+                preview["route_id"], preview["route_sha256"], preview["bundle_sha256"]
+            )
+        )
+        await asyncio.sleep(0)
+        mutation(manager, ros, lease)
+        with pytest.raises(NavigationError) as captured:
+            await pending
+        assert captured.value.code == code
+        assert manager.status()["phase"] == "SAFE_STOP"
+        assert ros.frozen and not ros.navigation_authorized
+        assert ("zero", 0.0, 0.0, 0.0) in ros.events
 
-    with pytest.raises(NavigationError, match="速度"):
-        asyncio.run(manager.set_speed(linear, angular))
-
-
-def test_speed_cannot_change_while_navigation_system_is_running(tmp_path):
-    manager = manager_for(tmp_path)
-    manager._processes["nav2"] = FakeProcess()
-
-    with pytest.raises(NavigationError, match="先停止"):
-        asyncio.run(manager.set_speed(0.10, 0.20))
-
-
-def test_speed_limits_are_rendered_into_complete_controller_config(tmp_path):
-    manager = manager_for(tmp_path)
-    asyncio.run(manager.set_speed(0.11, 0.25))
-    rendered = manager._write_controller_config().read_text(encoding="utf-8")
-
-    assert "max_vel_x: 0.11" in rendered
-    assert "max_speed_xy: 0.11" in rendered
-    assert "max_vel_theta: 0.25" in rendered
-    assert "acc_lim_x: 1.2" in rendered
-    assert "acc_lim_theta: 2.5" in rendered
+    asyncio.run(scenario())
 
 
-def test_goals_remain_locked_until_operator_confirms_initial_pose(tmp_path, monkeypatch):
-    manager = manager_for(tmp_path)
-    monkeypatch.setattr(manager, "_livox_running", lambda: True)
-    monkeypatch.setattr(manager, "_motion_gateway_active", lambda: True)
-    manager._phase = "awaiting_localization"
-    manager._checks = {name: name != "initial_pose" for name in manager.CHECK_ORDER}
-    manager._processes = {name: FakeProcess() for name in manager.PROCESS_ORDER}
+def test_heartbeat_failure_manual_takeover_and_process_death_fail_closed(tmp_path):
+    manager, ros, _clock, _lease, _digest = ready_manager(tmp_path / "heartbeat")
+    preview = asyncio.run(manager.preview_goal([1.0, 2.0, 0.5]))
+    goal = asyncio.run(
+        manager.confirm_goal(
+            preview["route_id"], preview["route_sha256"], preview["bundle_sha256"]
+        )
+    )
+    ros.authorization_ok = False
+    assert not manager.refresh_navigation_authorization()
+    assert manager.status()["phase"] == "SAFE_STOP"
 
-    with pytest.raises(NavigationError, match="人工重定位"):
-        manager.require_ready()
+    manager, ros, _clock, _lease, _digest = ready_manager(tmp_path / "manual")
+    manager.manual_takeover()
+    assert manager.status()["phase"] == "SAFE_STOP"
+    assert ros.frozen and not ros.navigation_authorized
 
-    status = manager.mark_localized()
-    assert status["localized"] is True
-    assert status["ready"] is True
-
-
-def test_start_refuses_non_web_owned_navigation_processes(tmp_path, monkeypatch):
-    manager = manager_for(tmp_path)
-    yaml, _pcd = add_map_pair(manager)
-    monkeypatch.setattr(manager, "_livox_running", lambda: True)
-    monkeypatch.setattr(manager, "_motion_gateway_active", lambda: True)
-    monkeypatch.setattr(manager, "_external_processes", lambda: ["FAST-LIO"])
-
-    with pytest.raises(NavigationError, match="非 Web 管理.*FAST-LIO"):
-        asyncio.run(manager.start(yaml.name))
+    manager, ros, _clock, _lease, _digest = ready_manager(tmp_path / "process")
+    manager._processes["scan"].returncode = 1
+    assert manager.status()["phase"] == "FAULT"
+    assert ros.frozen and not ros.navigation_authorized
 
 
-def test_require_ready_reports_specific_missing_checks(tmp_path, monkeypatch):
-    manager = manager_for(tmp_path)
-    add_map_pair(manager)
-    monkeypatch.setattr(manager, "_livox_running", lambda: True)
-    monkeypatch.setattr(manager, "_motion_gateway_active", lambda: True)
+def test_cancel_uses_cancelling_phase_and_stops_only_owned_processes(tmp_path):
+    async def scenario():
+        manager, ros, _clock, _lease, digest = manager_for(tmp_path)
+        await manager.start(active_bundle="site-001")
+        manager.mark_localized(digest)
+        manager.mark_scan_healthy()
+        observed = []
 
-    with pytest.raises(NavigationError, match="/cloud_registered.*Nav2 lifecycle"):
-        manager.require_ready()
+        async def terminate():
+            observed.append(manager.status()["phase"])
+            manager._processes.clear()
+
+        manager._terminate_owned = terminate
+        result = await manager.stop()
+        assert observed == ["CANCELLING"]
+        assert result["phase"] == "IDLE"
+        assert ros.events[-3:] == [
+            ("revoke",),
+            ("freeze", True),
+            ("zero", 0.0, 0.0, 0.0),
+        ] or ros.events[-4:] == [
+            ("revoke",),
+            ("freeze", True),
+            ("revoke",),
+            ("zero", 0.0, 0.0, 0.0),
+        ]
+
+    asyncio.run(scenario())
 
 
-def test_status_fails_closed_when_owned_process_exits(tmp_path, monkeypatch):
-    manager = manager_for(tmp_path)
-    add_map_pair(manager)
-    monkeypatch.setattr(manager, "_livox_running", lambda: True)
-    monkeypatch.setattr(manager, "_motion_gateway_active", lambda: True)
-    manager._phase = "ready"
-    manager._checks = {name: True for name in manager.CHECK_ORDER}
-    manager._processes = {
-        name: FakeProcess(returncode=1 if name == "nav2" else None)
-        for name in manager.PROCESS_ORDER
-    }
-
-    status = manager.status()
-
-    assert status["ready"] is False
-    assert status["phase"] == "error"
-    assert "nav2" in status["last_error"]
+def test_manager_source_has_no_nav2_or_long_running_service_control():
+    source = Path(sys.modules[NavigationManager.__module__].__file__).read_text(
+        encoding="utf-8"
+    )
+    for forbidden in (
+        "nav2",
+        "NavigateToPose",
+        "pointcloud_to_laserscan",
+        "go2-motion-sender.service",
+        "livox_ros_driver2",
+        "pkill",
+    ):
+        assert forbidden.lower() not in source.lower()
