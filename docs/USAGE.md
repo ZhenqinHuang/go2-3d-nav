@@ -126,6 +126,9 @@ sensor_msgs/msg/CameraInfo    # 与RGB profile匹配的内参和畸变
 ```bash
 docker pull koide3/direct_visual_lidar_calibration:humble
 
+# 含 SuperGlue 的固定版本由标定代码分支构建；构建后先做身份和入口验证
+powershell -ExecutionPolicy Bypass -File scripts/3d_nav/lidar_camera_calibration_container.ps1 -Action Verify
+
 # 预处理；INPUT_BAGS和OUTPUT必须是不同目录
 docker run --rm \
   -v "$INPUT_BAGS:/tmp/input_bags:ro" \

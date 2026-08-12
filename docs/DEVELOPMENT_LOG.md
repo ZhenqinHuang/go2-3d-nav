@@ -85,5 +85,13 @@
   - 使用 NID fine registration 求解完整 6DoF；
   - 采集 5–10 段静止多场景 bag，并留出至少 2 段只做验证。
 - 官方 Humble 容器当前为 `linux/amd64`；标定将在隔离的 x86 Docker/WSL 环境离线执行，Jetson 继续只负责采集。
+- Windows 开发机已启用 WSL 2 与 Docker Desktop Linux engine，并从官方
+  `docker/humble/Dockerfile_with_superglue` 构建、验证了隔离镜像
+  `go2/direct-visual-lidar-calibration:humble-superglue-02a0dc0`。
+  镜像内标定源码固定为 `02a0dc0`，SuperGlue 固定为 `ddcf11f`；ROS 2
+  的 7 个标定入口以及 PyTorch、OpenCV、SuperGlue 导入均已通过实测。
+- Jetson 项目服务停止后，`/lowcmd` 仍有 bare-DDS publisher/subscriber。
+  结合遥控器动作链，将其视为“遥控器意图进入机器狗内部控制器后的低层控制链”；
+  不能把发布者直接标成遥控器硬件。采集和标定工具均禁止发布该 topic。
 
 详细步骤见[受控运动数据采集计划](plans/2026-08-12-controlled-motion-data-collection.md)和[LiDAR–camera 标定设计](plans/2026-08-12-lidar-camera-calibration-design.md)。
