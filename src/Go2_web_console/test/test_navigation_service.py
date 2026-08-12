@@ -265,6 +265,32 @@ def test_late_plan_after_cancel_is_visible_but_never_executable(tmp_path):
     asyncio.run(scenario())
 
 
+def test_preview_is_invalidated_when_control_lease_moves_to_another_session(tmp_path):
+    release = asyncio.Event()
+    lease_identity = ["session-a"]
+
+    async def controlled(start, target, bundle):
+        await release.wait()
+        return await reachable_planner(start, target, bundle)
+
+    async def scenario():
+        manager, ros, _clock, _lease, digest = manager_for(tmp_path, planner=controlled)
+        manager._lease_check = lambda: lease_identity[0]
+        await manager.start(active_bundle="site-001")
+        manager.mark_localized(digest)
+        manager.mark_scan_healthy()
+        pending = asyncio.create_task(manager.preview_goal([1.0, 2.0, 0.5]))
+        await asyncio.sleep(0)
+        lease_identity[0] = "session-b"
+        release.set()
+        result = await pending
+        assert result["valid"] is False
+        assert manager.status()["phase"] == "SAFE_STOP"
+        assert ros.frozen and not ros.navigation_authorized
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize(
     "mutation",
     [
@@ -358,6 +384,21 @@ def test_heartbeat_failure_manual_takeover_and_process_death_fail_closed(tmp_pat
 
     manager, ros, _clock, _lease, _digest = ready_manager(tmp_path / "manual")
     manager.manual_takeover()
+    assert manager.status()["phase"] == "SAFE_STOP"
+    assert ros.frozen and not ros.navigation_authorized
+
+
+def test_navigation_health_failure_stops_before_refreshing_authorization(tmp_path):
+    manager, ros, _clock, _lease, _digest = ready_manager(tmp_path)
+    preview = asyncio.run(manager.preview_goal([1.0, 2.0, 0.5]))
+    asyncio.run(
+        manager.confirm_goal(
+            preview["route_id"], preview["route_sha256"], preview["bundle_sha256"]
+        )
+    )
+    ros.state["scan_healthy"] = False
+
+    assert not manager.refresh_navigation_authorization()
     assert manager.status()["phase"] == "SAFE_STOP"
     assert ros.frozen and not ros.navigation_authorized
 

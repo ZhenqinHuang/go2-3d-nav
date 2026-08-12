@@ -106,15 +106,17 @@ async def _invoke(method, *args):
 
 
 class ConsoleController:
-    def __init__(self, policy: ConsolePolicy, ros_adapter) -> None:
+    def __init__(self, policy: ConsolePolicy, ros_adapter, navigation_manager) -> None:
         self.policy = policy
         self.ros_adapter = ros_adapter
+        self.navigation_manager = navigation_manager
         self._last_sent_manual = (0.0, 0.0, 0.0)
 
     async def state(self) -> dict:
         ros_state = await _invoke(self.ros_adapter.get_state)
-        self._sync_nav_policy(ros_state)
-        return {**ros_state, **self.policy.public_state()}
+        navigation_state = await _invoke(self.navigation_manager.status)
+        self._sync_nav_policy(navigation_state)
+        return {**ros_state, **self.policy.public_state(), "navigation": navigation_state}
 
     async def posture(self, session_id: str, posture: str) -> bool:
         self.policy.authorize_control_action(session_id)
@@ -135,7 +137,7 @@ class ConsoleController:
         self.policy.authorize_stop_action(session_id)
         await self.force_stop()
         try:
-            await _invoke(self.ros_adapter.cancel_navigation)
+            await _invoke(self.navigation_manager.cancel)
         except Exception:
             pass
         self.policy.set_nav_active(False)
@@ -167,9 +169,13 @@ class ConsoleController:
         self, session_id: str, vx: float, vy: float, vyaw: float
     ) -> bool:
         ros_state = await _invoke(self.ros_adapter.get_state)
-        self._sync_nav_policy(ros_state)
+        navigation_state = await _invoke(self.navigation_manager.status)
+        self._sync_nav_policy(navigation_state)
         if any(abs(value) > 1e-9 for value in (vx, vy, vyaw)):
             self._require_motion_ready(ros_state)
+            if self._nav_active(navigation_state):
+                await _invoke(self.navigation_manager.manual_takeover)
+                self.policy.set_nav_active(False)
         self.policy.submit_manual(session_id, vx, vy, vyaw)
         command = self.policy.current_manual_command()
         result = bool(await _invoke(self.ros_adapter.manual_command, *command))
@@ -178,33 +184,25 @@ class ConsoleController:
 
     async def cancel_navigation(self, session_id: str) -> bool:
         self.policy.authorize_stop_action(session_id)
-        result = bool(await _invoke(self.ros_adapter.cancel_navigation))
-        if result:
-            self.policy.set_nav_active(False)
+        await _invoke(self.navigation_manager.cancel)
+        self.policy.set_nav_active(False)
+        return True
+
+    async def preview_goal(self, session_id: str, target) -> dict:
+        self.policy.heartbeat(session_id)
+        await _invoke(self.navigation_manager.require_ready)
+        result = await self.navigation_manager.preview_goal(target)
+        self.policy.set_nav_active(False)
         return result
 
-    async def navigate_to_pose(
-        self, session_id: str, x: float, y: float, yaw: float
-    ) -> bool:
+    async def confirm_goal(
+        self, session_id: str, route_id: str, route_sha: str, bundle_sha: str
+    ) -> dict:
         self.policy.heartbeat(session_id)
-        self._require_motion_ready(await self._motion_state())
-        result = bool(
-            await _invoke(self.ros_adapter.navigate_to_pose, x, y, yaw)
+        result = await self.navigation_manager.confirm_goal(
+            route_id, route_sha, bundle_sha
         )
-        if result:
-            self.policy.set_nav_active(True)
-        return result
-
-    async def navigate_through_poses(
-        self, session_id: str, poses: list[dict[str, float]]
-    ) -> bool:
-        self.policy.heartbeat(session_id)
-        self._require_motion_ready(await self._motion_state())
-        result = bool(
-            await _invoke(self.ros_adapter.navigate_through_poses, poses)
-        )
-        if result:
-            self.policy.set_nav_active(True)
+        self.policy.set_nav_active(result.get("phase") == "NAVIGATING")
         return result
 
     async def set_initial_pose(
@@ -216,15 +214,23 @@ class ConsoleController:
         )
 
     async def release(self, session_id: str, *, logout: bool = False) -> None:
+        held_control = self.policy.holds_control(session_id)
         if logout:
             self.policy.logout(session_id)
         else:
             self.policy.release_control(session_id)
-        await self.force_stop()
+        if held_control:
+            await _invoke(self.navigation_manager.cancel)
+            self.policy.set_nav_active(False)
+            await self.force_stop()
 
     async def disconnect(self, session_id: str) -> None:
+        held_control = self.policy.holds_control(session_id)
         self.policy.disconnect(session_id)
-        await self.force_stop()
+        if held_control:
+            await _invoke(self.navigation_manager.cancel)
+            self.policy.set_nav_active(False)
+            await self.force_stop()
 
     async def force_stop(self) -> None:
         await _invoke(self.ros_adapter.manual_command, 0.0, 0.0, 0.0)
@@ -232,20 +238,50 @@ class ConsoleController:
 
     async def watchdog_once(self) -> None:
         command = self.policy.current_manual_command()
+        policy_state = self.policy.public_state()
+        lease_held = bool(policy_state["control_lease_held"])
+        navigation_state = await _invoke(self.navigation_manager.status)
+        ros_state = await _invoke(self.ros_adapter.get_state)
+        if navigation_state.get("phase") == "STARTING_3D_STACK":
+            if (
+                ros_state.get("localization_ready") is True
+                and ros_state.get("tf_ready") is True
+            ):
+                await _invoke(
+                    self.navigation_manager.mark_localized,
+                    navigation_state.get("bundle_sha256"),
+                )
+            if ros_state.get("scan_healthy") is True:
+                await _invoke(self.navigation_manager.mark_scan_healthy)
+            navigation_state = await _invoke(self.navigation_manager.status)
+        navigating = self._nav_active(navigation_state)
+        if navigating and (
+            ros_state.get("localization_ready") is not True
+            or ros_state.get("tf_ready") is not True
+        ):
+            await _invoke(self.navigation_manager.mark_localization_lost)
+            self.policy.set_nav_active(False)
+        elif navigating and ros_state.get("scan_healthy") is not True:
+            await _invoke(self.navigation_manager.mark_scan_stale)
+            self.policy.set_nav_active(False)
+        elif not lease_held and navigating:
+            await _invoke(self.navigation_manager.cancel)
+            self.policy.set_nav_active(False)
+        elif lease_held and navigating:
+            await _invoke(self.navigation_manager.mark_scan_healthy)
+            await _invoke(self.navigation_manager.refresh_navigation_authorization)
         if command != self._last_sent_manual:
             await _invoke(self.ros_adapter.manual_command, *command)
             self._last_sent_manual = command
 
     def _sync_nav_policy(self, state: dict) -> None:
-        value = str(state.get("nav2_status", "IDLE")).upper()
-        self.policy.set_nav_active(
-            value in {"ACCEPTED", "EXECUTING", "CANCELING", "ACTIVE"}
-        )
+        self.policy.set_nav_active(self._nav_active(state))
 
     async def _motion_state(self) -> dict:
         state = await _invoke(self.ros_adapter.get_state)
-        self._sync_nav_policy(state)
-        return state
+        navigation_state = await _invoke(self.navigation_manager.status)
+        self._sync_nav_policy(navigation_state)
+        return {**state, "nav_active": self._nav_active(navigation_state)}
 
     @staticmethod
     def _require_gateway_online(state: dict) -> None:
@@ -267,8 +303,8 @@ class ConsoleController:
     @staticmethod
     def _nav_active(state: dict) -> bool:
         return bool(state.get("nav_active", False)) or str(
-            state.get("nav2_status", "IDLE")
-        ).upper() in {"ACCEPTED", "EXECUTING", "CANCELING", "ACTIVE"}
+            state.get("phase", "IDLE")
+        ).upper() in {"NAVIGATING", "CANCELLING"}
 
     @staticmethod
     def _velocity_zero(state: dict) -> bool:
@@ -296,7 +332,15 @@ def create_app(
     navigation_manager: Optional[NavigationManager] = None,
 ) -> web.Application:
     config = config or ConsoleServerConfig()
-    controller = ConsoleController(policy, ros_adapter)
+    navigation_manager = navigation_manager or NavigationManager(
+        ros_adapter=ros_adapter,
+        lease_check=policy.control_lease_identity,
+    )
+    if mapping_manager is None:
+        mapping_manager = MappingManager(navigation_start=navigation_manager.start)
+    else:
+        mapping_manager._navigation_start = navigation_manager.start
+    controller = ConsoleController(policy, ros_adapter, navigation_manager)
     rate_limiter = RateLimiter(
         limit=config.api_rate_limit,
         window_sec=config.api_rate_window_sec,
@@ -322,11 +366,14 @@ def create_app(
             return _api_response(
                 ok=False, code=exc.code, message=str(exc), status=409
             )
+        except NavigationError as exc:
+            return _api_response(
+                ok=False, code=exc.code, message=str(exc), status=409
+            )
         except (
             ControlLeaseError,
             ManualControlError,
             MappingError,
-            NavigationError,
         ) as exc:
             return _api_response(
                 ok=False,
@@ -378,9 +425,7 @@ def create_app(
     app[CONSOLE_CONTROLLER_KEY] = controller
     app[CONSOLE_POLICY_KEY] = policy
     app[CONSOLE_CONFIG_KEY] = config
-    mapping_manager = mapping_manager or MappingManager()
     app[MAPPING_MANAGER_KEY] = mapping_manager
-    navigation_manager = navigation_manager or NavigationManager()
     app[NAVIGATION_MANAGER_KEY] = navigation_manager
 
     def authenticated_session(request) -> str:
@@ -414,6 +459,24 @@ def create_app(
             raise ValueError("pose position is out of range")
         if abs(yaw) > math.pi:
             raise ValueError("pose yaw must be within [-pi, pi]")
+        return values
+
+    def parse_3d_goal(data: dict) -> tuple[list[float], int]:
+        target = [float(data[name]) for name in ("x", "y", "z")]
+        if not all(math.isfinite(value) for value in target):
+            raise ValueError("goal x, y and z must be finite")
+        layer = data.get("layer")
+        if type(layer) is not int or layer < 0:
+            raise ValueError("goal layer must be a nonnegative integer")
+        return target, layer
+
+    def parse_route_binding(data: dict) -> tuple[str, str, str]:
+        values = tuple(
+            str(data.get(name, ""))
+            for name in ("route_id", "route_sha256", "bundle_sha256")
+        )
+        if not values[0] or any(len(value) != 64 for value in values[1:]):
+            raise ValueError("route_id, route SHA and bundle SHA are required")
         return values
 
     async def login(request):
@@ -526,38 +589,34 @@ def create_app(
             status=200 if success else 503,
         )
 
-    async def navigate_to_pose(request):
+    async def preview_goal(request):
         session_id = protected_session(request)
-        await _invoke(navigation_manager.require_ready)
-        x, y, yaw = parse_pose(await parse_json(request))
-        success = await controller.navigate_to_pose(session_id, x, y, yaw)
+        target, layer = parse_3d_goal(await parse_json(request))
+        result = await controller.preview_goal(session_id, target)
         return _api_response(
-            {"accepted": success},
-            ok=success,
-            code="navigation_goal_accepted" if success else "navigation_goal_rejected",
-            status=200 if success else 503,
+            {**result, "layer": layer},
+            code="goal_preview_ready",
         )
 
-    async def navigate_through_poses(request):
+    async def confirm_goal(request):
         session_id = protected_session(request)
-        await _invoke(navigation_manager.require_ready)
         data = await parse_json(request)
-        raw_poses = data.get("poses")
-        if not isinstance(raw_poses, list) or not 1 <= len(raw_poses) <= 100:
-            raise ValueError("poses must contain between 1 and 100 items")
-        poses = []
-        for raw_pose in raw_poses:
-            if not isinstance(raw_pose, dict):
-                raise ValueError("every pose must be an object")
-            x, y, yaw = parse_pose(raw_pose)
-            poses.append({"x": x, "y": y, "yaw": yaw})
-        success = await controller.navigate_through_poses(session_id, poses)
+        result = await controller.confirm_goal(session_id, *parse_route_binding(data))
         return _api_response(
-            {"accepted": success},
-            ok=success,
-            code="navigation_waypoints_accepted" if success else "navigation_waypoints_rejected",
-            status=200 if success else 503,
+            result,
+            code="navigation_started",
         )
+
+    async def confirm_waypoints(request):
+        session_id = protected_session(request)
+        data = await parse_json(request)
+        routes = data.get("routes")
+        if not isinstance(routes, list) or len(routes) != 1 or not isinstance(routes[0], dict):
+            raise ValueError("the first release accepts one confirmed route at a time")
+        result = await controller.confirm_goal(
+            session_id, *parse_route_binding(routes[0])
+        )
+        return _api_response(result, code="navigation_started")
 
     async def set_initial_pose(request):
         session_id = protected_session(request)
@@ -576,7 +635,11 @@ def create_app(
                 else True
             )
             if localized:
-                await _invoke(navigation_manager.mark_localized)
+                navigation_state = await _invoke(navigation_manager.status)
+                await _invoke(
+                    navigation_manager.mark_localized,
+                    navigation_state.get("bundle_sha256"),
+                )
             else:
                 raise ControlSafetyError(
                     "localization_update_timeout",
@@ -594,25 +657,22 @@ def create_app(
         return _api_response(await _invoke(mapping_manager.status))
 
     async def mapping_start(request):
-        protected_session(request)
+        session_id = protected_session(request)
+        policy.heartbeat(session_id)
         state_data = await controller.state()
         if bool(state_data.get("nav_active", False)):
-            raise MappingError("Nav2 正在执行任务，请先取消导航")
+            raise MappingError("navigation is active; cancel it before mapping")
         navigation_state = await _invoke(navigation_manager.status)
         if bool(navigation_state.get("running", False)):
-            raise MappingError("定位与 Nav2 正在运行，请先停止导航系统")
+            raise MappingError("the 3D stack must be stopped before mapping")
         result = await mapping_manager.start(nav_active=False)
         return _api_response(result, code="mapping_started")
 
     async def mapping_stop(request):
-        protected_session(request)
-        result = await mapping_manager.stop_and_save()
-        return _api_response(result, code="mapping_saved")
-
-    async def mapping_convert(request):
-        protected_session(request)
-        result = await mapping_manager.convert_latest()
-        return _api_response(result, code="map_bundle_promoted")
+        session_id = protected_session(request)
+        policy.heartbeat(session_id)
+        result = await mapping_manager.stop_build_and_activate()
+        return _api_response(result, code="navigation_ready")
 
     async def mapping_map_bundle(request):
         authenticated_session(request)
@@ -631,36 +691,28 @@ def create_app(
         authenticated_session(request)
         return _api_response(await _invoke(navigation_manager.status))
 
-    async def navigation_system_speed(request):
-        authenticated_session(request)
-        return _api_response(await _invoke(navigation_manager.speed))
-
-    async def navigation_system_speed_update(request):
-        protected_session(request)
-        data = await parse_json(request)
-        result = await navigation_manager.set_speed(
-            data.get("linear"), data.get("angular")
-        )
-        return _api_response(result, code="navigation_speed_updated")
-
     async def navigation_system_start(request):
-        protected_session(request)
+        session_id = protected_session(request)
+        policy.heartbeat(session_id)
         mapping_state = await _invoke(mapping_manager.status)
         if bool(mapping_state.get("mapping_running", False)):
-            raise NavigationError("FAST-LIO 正在建图，请先停止并保存当前建图")
+            raise NavigationError(
+                "mapping is active; finish it before starting navigation",
+                code="mapping_active",
+            )
         data = await parse_json(request)
-        map_name = str(data.get("map_name", ""))
-        result = await navigation_manager.start(map_name)
+        bundle_id = str(
+            data.get("active_bundle") or mapping_state.get("active_bundle") or ""
+        )
+        if not bundle_id:
+            raise NavigationError("No active 3D bundle", code="map_invalid")
+        result = await navigation_manager.start(bundle_id)
         return _api_response(result, code="navigation_system_started")
 
     async def navigation_system_stop(request):
-        protected_session(request)
+        session_id = protected_session(request)
+        policy.heartbeat(session_id)
         await controller.force_stop()
-        try:
-            await _invoke(controller.ros_adapter.cancel_navigation)
-        except Exception:
-            # Stopping the owned Nav2 process groups remains the fail-safe path.
-            pass
         result = await navigation_manager.stop()
         return _api_response(result, code="navigation_system_stopped")
 
@@ -822,20 +874,16 @@ def create_app(
         "/api/control/reset-emergency-stop", reset_emergency_stop
     )
     app.router.add_post("/api/navigation/cancel", cancel_navigation)
-    app.router.add_post("/api/navigation/goal", navigate_to_pose)
-    app.router.add_post("/api/navigation/waypoints", navigate_through_poses)
+    app.router.add_post("/api/navigation/goal/preview", preview_goal)
+    app.router.add_post("/api/navigation/goal", confirm_goal)
+    app.router.add_post("/api/navigation/waypoints", confirm_waypoints)
     app.router.add_get("/api/navigation/system/status", navigation_system_status)
-    app.router.add_get("/api/navigation/system/speed", navigation_system_speed)
-    app.router.add_post(
-        "/api/navigation/system/speed", navigation_system_speed_update
-    )
     app.router.add_post("/api/navigation/system/start", navigation_system_start)
     app.router.add_post("/api/navigation/system/stop", navigation_system_stop)
     app.router.add_post("/api/localization/initialpose", set_initial_pose)
     app.router.add_get("/api/mapping/status", mapping_status)
     app.router.add_post("/api/mapping/start", mapping_start)
     app.router.add_post("/api/mapping/stop", mapping_stop)
-    app.router.add_post("/api/mapping/convert", mapping_convert)
     app.router.add_get(
         "/api/mapping/maps/{map_name}/bundle", mapping_map_bundle
     )
@@ -907,9 +955,7 @@ def main(argv=None) -> None:
     if arguments.demo:
         from .ros_adapter import DemoRosAdapter
 
-        ros_adapter = DemoRosAdapter(
-            nav2_status=os.environ.get("GO2_CONSOLE_DEMO_NAV_STATUS", "IDLE")
-        )
+        ros_adapter = DemoRosAdapter()
     else:
         from .ros_adapter import RclpyRosAdapter
 

@@ -97,6 +97,7 @@ class NavigationManager:
         self._scan_healthy_at: Optional[float] = None
         self._preview: Optional[dict] = None
         self._goal_id: Optional[str] = None
+        self._lease_identity = None
         self._last_error: Optional[str] = None
         if not math.isfinite(self.planner_timeout_sec) or self.planner_timeout_sec <= 0:
             raise ValueError("planner_timeout_sec must be finite and positive")
@@ -187,6 +188,7 @@ class NavigationManager:
             self._scan_healthy_at = None
             self._preview = None
             self._goal_id = None
+            self._lease_identity = None
             self._last_error = None
             self._request_zero_motion()
             prefix = self._ros_prefix()
@@ -281,8 +283,12 @@ class NavigationManager:
             )
         return [float(value) for value in target]
 
-    def _motion_gate_reason(self) -> Optional[tuple[str, str]]:
-        if not self._lease_check():
+    def _execution_gate_reason(self) -> Optional[tuple[str, str]]:
+        lease_identity = self._lease_check()
+        if not lease_identity or (
+            self._lease_identity is not None
+            and lease_identity != self._lease_identity
+        ):
             return "control_lease_required", "A current control lease is required"
         state = self.ros.get_state()
         if state.get("estop_latched") is True:
@@ -304,6 +310,13 @@ class NavigationManager:
             return "map_changed", "Active map bundle changed"
         if state.get("nav_publisher_count") != 1:
             return "duplicate_cmd_vel_publisher", "Navigation velocity publisher is not unique"
+        return None
+
+    def _motion_gate_reason(self) -> Optional[tuple[str, str]]:
+        reason = self._execution_gate_reason()
+        if reason is not None:
+            return reason
+        state = self.ros.get_state()
         velocity = state.get("velocity")
         if not isinstance(velocity, dict) or any(
             not isinstance(velocity.get(name), (int, float))
@@ -333,6 +346,7 @@ class NavigationManager:
         async with self._lock():
             self.require_ready()
             generation = self._generation
+            self._lease_identity = self._lease_check()
             bundle = self._active_bundle(self._bundle_id)
             state = self.ros.get_state()
             odometry = state.get("odometry") or {}
@@ -478,6 +492,10 @@ class NavigationManager:
     def refresh_navigation_authorization(self) -> bool:
         if self._phase != "NAVIGATING" or self._goal_id is None or self._bundle_sha is None:
             return False
+        reason = self._execution_gate_reason()
+        if reason is not None:
+            self._enter_safe("SAFE_STOP", reason[1])
+            return False
         if not self.ros.heartbeat_navigation(self._goal_id, self._bundle_sha):
             self._enter_safe("SAFE_STOP", "Navigation authorization heartbeat failed")
             return False
@@ -523,6 +541,7 @@ class NavigationManager:
         self._generation += 1
         self._preview = None
         self._goal_id = None
+        self._lease_identity = None
 
     def _request_zero_motion(self) -> None:
         self.ros.revoke_navigation()

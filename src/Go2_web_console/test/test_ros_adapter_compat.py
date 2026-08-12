@@ -170,6 +170,7 @@ def test_publish_pct_path_rejects_missing_or_stale_tf(monkeypatch):
 def test_adapter_has_no_nav2_action_client():
     source = Path(adapter_module.__file__).read_text(encoding="utf-8")
 
+    assert "nav2" not in source.lower()
     for forbidden in (
         "NavigateToPose",
         "NavigateThroughPoses",

@@ -2,6 +2,7 @@ import asyncio
 from functools import wraps
 import importlib
 import importlib.util
+import inspect
 from pathlib import Path
 import sys
 
@@ -40,9 +41,11 @@ class FakeRosAdapter:
             "gateway_link": "online",
             "motion_mode": "idle",
             "velocity": {"vx": 0.0, "vy": 0.0, "vyaw": 0.0},
-            "odometry": {"x": 1.0, "y": 2.0, "yaw": 0.3},
-            "nav2_status": "IDLE",
+            "odometry": {"x": 1.0, "y": 2.0, "z": 0.2, "yaw": 0.3},
             "localization_ready": True,
+            "tf_ready": True,
+            "scan_healthy": True,
+            "nav_publisher_count": 1,
             "active_source": "idle",
             "estop_latched": False,
             "posture": "unknown",
@@ -87,17 +90,6 @@ class FakeRosAdapter:
 
     async def cancel_navigation(self):
         self.calls.append(("cancel_navigation",))
-        self.state_data["nav2_status"] = "IDLE"
-        return True
-
-    async def navigate_to_pose(self, x, y, yaw):
-        self.calls.append(("navigate_to_pose", x, y, yaw))
-        self.state_data["nav2_status"] = "ACCEPTED"
-        return True
-
-    async def navigate_through_poses(self, poses):
-        self.calls.append(("navigate_through_poses", poses))
-        self.state_data["nav2_status"] = "ACCEPTED"
         return True
 
     async def set_initial_pose(self, x, y, yaw):
@@ -108,6 +100,7 @@ class FakeRosAdapter:
 class FakeMappingManager:
     def __init__(self):
         self.calls = []
+        self._navigation_start = lambda _bundle: None
         self.state = {
             "mapping_running": False,
             "mapping_owned": False,
@@ -117,6 +110,7 @@ class FakeMappingManager:
             "message": "ready",
             "pointclouds": [],
             "maps": [],
+            "active_bundle": None,
         }
 
     def status(self):
@@ -130,16 +124,17 @@ class FakeMappingManager:
         self.state["session_pcd"] = "map.pcd"
         return dict(self.state)
 
-    async def stop_and_save(self):
-        self.calls.append(("stop_and_save",))
-        self.state["mapping_running"] = False
-        self.state["mapping_owned"] = False
-        self.state["last_pcd"] = {"name": "map.pcd", "bytes": 2048}
-        return dict(self.state)
-
-    async def convert_latest(self):
-        self.calls.append(("convert_latest",))
-        self.state["maps"] = [{"name": "map.yaml", "bytes": 200}]
+    async def stop_build_and_activate(self):
+        self.calls.append(("stop_build_and_activate",))
+        self.state.update(
+            mapping_running=False,
+            mapping_owned=False,
+            active_bundle="site-001",
+            phase="nav_ready_pending",
+        )
+        result = self._navigation_start("site-001")
+        if inspect.isawaitable(result):
+            await result
         return dict(self.state)
 
     def map_bundle(self, map_name):
@@ -151,76 +146,97 @@ class FakeNavigationManager:
     def __init__(self):
         self.calls = []
         self.state = {
-            "phase": "ready",
+            "phase": "NAV_READY",
             "running": False,
             "ready": True,
             "stack_ready": True,
             "localized": True,
-            "selected_map": "MID360_web_20260803_142003_map.yaml",
-            "selected_pcd": "MID360_web_20260803_142003.pcd",
-            "checks": {"navigate_to_pose": True, "initial_pose": True},
-            "processes": {"nav2": True},
-            "speed": {
-                "linear": 0.25,
-                "angular": 0.60,
-                "limits": {
-                    "linear_min": 0.05,
-                    "linear_max": 0.60,
-                    "angular_min": 0.10,
-                    "angular_max": 1.40,
-                },
-            },
-            "available_maps": [
-                {
-                    "map_name": "MID360_web_20260803_142003_map.yaml",
-                    "pcd_name": "MID360_web_20260803_142003.pcd",
-                }
-            ],
-            "message": "ready",
+            "active_bundle": "site-001",
+            "bundle_sha256": "a" * 64,
+            "processes": {"localization": True, "scan": True},
             "last_error": None,
+        }
+        self.preview = {
+            "phase": "GOAL_DRAFT",
+            "valid": True,
+            "route_id": "route-1",
+            "route_sha256": "c" * 64,
+            "bundle_sha256": "a" * 64,
+            "target": [1.0, 2.0, 0.4],
+            "points": [[0.0, 0.0, 0.2], [1.0, 2.0, 0.4]],
         }
 
     def status(self):
         return dict(self.state)
 
-    def speed(self):
-        return dict(self.state["speed"])
-
-    async def set_speed(self, linear, angular):
-        self.calls.append(("set_speed", linear, angular))
-        self.state["speed"] = {
-            **self.state["speed"],
-            "linear": float(linear),
-            "angular": float(angular),
-        }
-        return self.speed()
-
     def require_ready(self):
         if not self.state["ready"]:
-            raise NavigationError("定位与导航系统未就绪：/navigate_to_pose action")
+            raise NavigationError(
+                "3D navigation is not ready", code="navigation_not_ready"
+            )
 
     def require_stack_ready(self):
         if not self.state["stack_ready"]:
-            raise NavigationError("定位与 Nav2 尚未完成启动")
+            raise NavigationError("3D stack is not ready", code="navigation_not_ready")
 
-    def mark_localized(self):
-        self.calls.append(("mark_localized",))
+    def mark_localized(self, bundle_sha):
+        self.calls.append(("mark_localized", bundle_sha))
         self.state["localized"] = True
         self.state["ready"] = True
-        self.state["checks"]["initial_pose"] = True
         return dict(self.state)
 
-    async def start(self, map_name):
-        self.calls.append(("start", map_name))
-        self.state["phase"] = "ready"
-        self.state["running"] = True
-        self.state["ready"] = True
-        self.state["selected_map"] = map_name
+    def mark_scan_healthy(self):
+        self.calls.append(("mark_scan_healthy",))
+        if self.state["localized"]:
+            self.state.update(phase="NAV_READY", ready=True)
         return dict(self.state)
+
+    async def start(self, active_bundle):
+        self.calls.append(("start", active_bundle))
+        self.state["phase"] = "STARTING_3D_STACK"
+        self.state["running"] = True
+        self.state["ready"] = False
+        self.state["active_bundle"] = active_bundle
+        return dict(self.state)
+
+    async def preview_goal(self, target):
+        self.calls.append(("preview_goal", target))
+        self.state["phase"] = "GOAL_DRAFT"
+        return dict(self.preview)
+
+    async def confirm_goal(self, route_id, route_sha, bundle_sha):
+        self.calls.append(("confirm_goal", route_id, route_sha, bundle_sha))
+        if (route_id, route_sha, bundle_sha) != (
+            self.preview["route_id"],
+            self.preview["route_sha256"],
+            self.preview["bundle_sha256"],
+        ):
+            raise NavigationError("Preview confirmation is stale", code="stale_preview")
+        self.state["phase"] = "NAVIGATING"
+        return {
+            "phase": "NAVIGATING",
+            "goal_id": "goal-1",
+            "route_sha256": route_sha,
+            "bundle_sha256": bundle_sha,
+        }
+
+    async def cancel(self):
+        self.calls.append(("cancel",))
+        self.state["phase"] = "NAV_READY"
+        return dict(self.state)
+
+    def manual_takeover(self):
+        self.calls.append(("manual_takeover",))
+        self.state["phase"] = "SAFE_STOP"
+        return dict(self.state)
+
+    def refresh_navigation_authorization(self):
+        self.calls.append(("refresh_navigation_authorization",))
+        return True
 
     async def stop(self):
         self.calls.append(("stop",))
-        self.state["phase"] = "idle"
+        self.state["phase"] = "IDLE"
         self.state["running"] = False
         self.state["ready"] = False
         return dict(self.state)
@@ -402,7 +418,8 @@ async def test_single_control_lease_conflicts_and_can_be_released():
 @async_test
 async def test_arm_endpoints_are_removed_and_cancel_navigation_remains():
     module = load_server()
-    app, ros, _clock = make_app(module)
+    navigation = FakeNavigationManager()
+    app, _ros, _clock = make_app(module, navigation=navigation)
     async with TestClient(TestServer(app), cookie_jar=CookieJar(unsafe=True)) as client:
         _, data = await login(client)
         headers = {"X-CSRF-Token": data["csrf_token"]}
@@ -413,9 +430,7 @@ async def test_arm_endpoints_are_removed_and_cancel_navigation_remains():
         assert (
             await client.post("/api/navigation/cancel", headers=headers)
         ).status == 200
-        assert [call[0] for call in ros.calls if call[0] != "manual"] == [
-            "cancel_navigation",
-        ]
+        assert ("cancel",) in navigation.calls
 
 
 @async_test
@@ -441,10 +456,9 @@ async def test_normalized_control_api_uses_gateway_services_and_removes_recovery
 
         assert stand.status == lie.status == emergency.status == 200
         assert set((await stand.json())) == {"ok", "code", "message", "data"}
-        assert [call for call in ros.calls if call[0] != "manual"][-4:] == [
+        assert [call for call in ros.calls if call[0] != "manual"][-3:] == [
             ("set_posture", "stand"),
             ("set_posture", "lie"),
-            ("cancel_navigation",),
             ("emergency_stop",),
         ]
         for removed in (
@@ -460,7 +474,8 @@ async def test_normalized_control_api_uses_gateway_services_and_removes_recovery
 @async_test
 async def test_emergency_stop_and_navigation_cancel_need_auth_but_not_control_lease():
     module = load_server()
-    app, ros, _clock = make_app(module)
+    navigation = FakeNavigationManager()
+    app, ros, _clock = make_app(module, navigation=navigation)
     async with TestClient(TestServer(app), cookie_jar=CookieJar(unsafe=True)) as client:
         _, login_data = await login(client)
         headers = {"X-CSRF-Token": login_data["csrf_token"]}
@@ -472,7 +487,7 @@ async def test_emergency_stop_and_navigation_cancel_need_auth_but_not_control_le
 
         assert stopped.status == canceled.status == 200
         assert ("emergency_stop",) in ros.calls
-        assert ("cancel_navigation",) in ros.calls
+        assert navigation.calls.count(("cancel",)) >= 2
 
 
 @async_test
@@ -526,13 +541,14 @@ async def test_lie_requires_confirmation_and_estop_reset_has_server_gates():
         assert (await unconfirmed.json())["code"] == "confirmation_required"
 
         ros.state_data["estop_latched"] = True
-        ros.state_data["nav2_status"] = "EXECUTING"
+        navigation = app[module.NAVIGATION_MANAGER_KEY]
+        navigation.state["phase"] = "NAVIGATING"
         blocked = await client.post(
             "/api/control/reset-emergency-stop", headers=headers
         )
         assert blocked.status == 409
 
-        ros.state_data["nav2_status"] = "IDLE"
+        navigation.state["phase"] = "NAV_READY"
         reset = await client.post(
             "/api/control/reset-emergency-stop", headers=headers
         )
@@ -541,23 +557,25 @@ async def test_lie_requires_confirmation_and_estop_reset_has_server_gates():
 
 
 @async_test
-async def test_nav2_active_rejects_manual_and_browser_timeout_sends_zero():
+async def test_navigation_active_yields_to_manual_and_browser_timeout_sends_zero():
     module = load_server()
-    app, ros, clock = make_app(module)
+    navigation = FakeNavigationManager()
+    app, ros, clock = make_app(module, navigation=navigation)
     async with TestClient(TestServer(app), cookie_jar=CookieJar(unsafe=True)) as client:
         _, data = await login(client)
         headers = {"X-CSRF-Token": data["csrf_token"]}
         await client.post("/api/control/acquire", headers=headers)
-        ros.state_data["nav2_status"] = "EXECUTING"
+        navigation.state["phase"] = "NAVIGATING"
 
         blocked = await client.post(
             "/api/control/manual",
             headers=headers,
             json={"vx": 0.2, "vy": 0.0, "vyaw": 0.0},
         )
-        assert blocked.status == 409
+        assert blocked.status == 200
+        assert ("manual_takeover",) in navigation.calls
 
-        ros.state_data["nav2_status"] = "IDLE"
+        navigation.state["phase"] = "NAV_READY"
         moving = await client.post(
             "/api/control/manual",
             headers=headers,
@@ -574,27 +592,28 @@ async def test_navigation_and_localization_require_auth_csrf_and_control_lease()
     module = load_server()
     app, _ros, _clock = make_app(module)
     async with TestClient(TestServer(app), cookie_jar=CookieJar(unsafe=True)) as client:
-        payload = {"x": 1.0, "y": 2.0, "yaw": 0.3}
-        assert (await client.post("/api/navigation/goal", json=payload)).status == 401
+        payload = {"x": 1.0, "y": 2.0, "z": 0.3, "layer": 1}
+        endpoint = "/api/navigation/goal/preview"
+        assert (await client.post(endpoint, json=payload)).status == 401
 
         _, data = await login(client)
-        assert (await client.post("/api/navigation/goal", json=payload)).status == 403
+        assert (await client.post(endpoint, json=payload)).status == 403
         headers = {"X-CSRF-Token": data["csrf_token"]}
         assert (
             await client.post(
-                "/api/navigation/goal", headers=headers, json=payload
+                endpoint, headers=headers, json=payload
             )
         ).status == 409
         await client.post("/api/control/acquire", headers=headers)
         assert (
             await client.post(
-                "/api/navigation/goal", headers=headers, json=payload
+                endpoint, headers=headers, json=payload
             )
         ).status == 200
 
 
 @async_test
-async def test_mapping_status_requires_login_and_actions_do_not_require_motion_lease():
+async def test_mapping_status_requires_login_and_actions_require_control_lease():
     module = load_server()
     mapping = FakeMappingManager()
     app, _ros, _clock = make_app(module, mapping=mapping)
@@ -608,27 +627,27 @@ async def test_mapping_status_requires_login_and_actions_do_not_require_motion_l
 
         assert (await client.post("/api/mapping/start")).status == 403
         headers = {"X-CSRF-Token": data["csrf_token"]}
+        assert (await client.post("/api/mapping/start", headers=headers)).status == 409
+        await client.post("/api/control/acquire", headers=headers)
         assert (await client.post("/api/mapping/start", headers=headers)).status == 200
         assert (await client.post("/api/mapping/stop", headers=headers)).status == 200
-        assert (await client.post("/api/mapping/convert", headers=headers)).status == 200
-        assert mapping.calls == [
-            ("status",),
-            ("start", False),
-            ("stop_and_save",),
-            ("convert_latest",),
-        ]
+        assert ("start", False) in mapping.calls
+        assert ("stop_build_and_activate",) in mapping.calls
 
 
 @async_test
 async def test_mapping_start_refuses_active_navigation_before_manager_action():
     module = load_server()
-    ros = FakeRosAdapter()
-    ros.state_data["nav2_status"] = "EXECUTING"
+    navigation = FakeNavigationManager()
+    navigation.state.update(phase="NAVIGATING", running=True)
     mapping = FakeMappingManager()
-    app, _ros, _clock = make_app(module, ros=ros, mapping=mapping)
+    app, _ros, _clock = make_app(
+        module, mapping=mapping, navigation=navigation
+    )
     async with TestClient(TestServer(app), cookie_jar=CookieJar(unsafe=True)) as client:
         _, data = await login(client)
         headers = {"X-CSRF-Token": data["csrf_token"]}
+        await client.post("/api/control/acquire", headers=headers)
         response = await client.post("/api/mapping/start", headers=headers)
         assert response.status == 409
         assert mapping.calls == []
@@ -647,59 +666,41 @@ async def test_navigation_system_status_start_and_stop_use_fixed_api():
         _, data = await login(client)
         status = await client.get("/api/navigation/system/status")
         assert status.status == 200
-        assert (await status.json())["data"]["available_maps"][0]["pcd_name"].endswith(
-            ".pcd"
-        )
+        assert (await status.json())["data"]["active_bundle"] == "site-001"
 
-        map_name = "MID360_web_20260803_142003_map.yaml"
+        bundle_id = "site-001"
         assert (
             await client.post(
-                "/api/navigation/system/start", json={"map_name": map_name}
+                "/api/navigation/system/start", json={"active_bundle": bundle_id}
             )
         ).status == 403
         headers = {"X-CSRF-Token": data["csrf_token"]}
+        await client.post("/api/control/acquire", headers=headers)
         started = await client.post(
             "/api/navigation/system/start",
             headers=headers,
-            json={"map_name": map_name},
+            json={"active_bundle": bundle_id},
         )
         assert started.status == 200
         stopped = await client.post(
             "/api/navigation/system/stop", headers=headers
         )
         assert stopped.status == 200
-        assert navigation.calls == [("start", map_name), ("stop",)]
+        assert ("start", bundle_id) in navigation.calls
+        assert ("stop",) in navigation.calls
 
 
 @async_test
-async def test_navigation_speed_uses_authenticated_fixed_api_and_csrf():
+async def test_removed_2d_navigation_speed_api_is_not_available():
     module = load_server()
     navigation = FakeNavigationManager()
     app, _ros, _clock = make_app(module, navigation=navigation)
     async with TestClient(TestServer(app), cookie_jar=CookieJar(unsafe=True)) as client:
-        assert (await client.get("/api/navigation/system/speed")).status == 401
-        _, data = await login(client)
-
-        response = await client.get("/api/navigation/system/speed")
-        assert response.status == 200
-        assert (await response.json())["data"]["linear"] == 0.25
-
-        payload = {"linear": 0.10, "angular": 0.25}
-        assert (
-            await client.post("/api/navigation/system/speed", json=payload)
-        ).status == 403
-        response = await client.post(
-            "/api/navigation/system/speed",
-            headers={"X-CSRF-Token": data["csrf_token"]},
-            json=payload,
-        )
-        assert response.status == 200
-        assert (await response.json())["data"] == {
-            "linear": 0.10,
-            "angular": 0.25,
-            "limits": navigation.state["speed"]["limits"],
+        assert (await client.get("/api/navigation/system/speed")).status == 404
+        assert (await client.post("/api/navigation/system/speed", json={})).status in {
+            404,
+            405,
         }
-        assert navigation.calls == [("set_speed", 0.10, 0.25)]
 
 
 @async_test
@@ -715,24 +716,23 @@ async def test_navigation_system_refuses_mapping_and_goal_reports_readiness():
     async with TestClient(TestServer(app), cookie_jar=CookieJar(unsafe=True)) as client:
         _, data = await login(client)
         headers = {"X-CSRF-Token": data["csrf_token"]}
-        map_name = "MID360_web_20260803_142003_map.yaml"
+        await client.post("/api/control/acquire", headers=headers)
         response = await client.post(
             "/api/navigation/system/start",
             headers=headers,
-            json={"map_name": map_name},
+            json={"active_bundle": "site-001"},
         )
         assert response.status == 409
-        assert "正在建图" in (await response.json())["message"]
+        assert (await response.json())["code"] == "mapping_active"
         assert navigation.calls == []
 
-        await client.post("/api/control/acquire", headers=headers)
         goal = await client.post(
-            "/api/navigation/goal",
+            "/api/navigation/goal/preview",
             headers=headers,
-            json={"x": 1.0, "y": 2.0, "yaw": 0.0},
+            json={"x": 1.0, "y": 2.0, "z": 0.2, "layer": 1},
         )
         assert goal.status == 409
-        assert "/navigate_to_pose" in (await goal.json())["message"]
+        assert (await goal.json())["code"] == "navigation_not_ready"
 
 
 @async_test
@@ -747,9 +747,10 @@ async def test_mapping_start_refuses_running_navigation_system():
     async with TestClient(TestServer(app), cookie_jar=CookieJar(unsafe=True)) as client:
         _, data = await login(client)
         headers = {"X-CSRF-Token": data["csrf_token"]}
+        await client.post("/api/control/acquire", headers=headers)
         response = await client.post("/api/mapping/start", headers=headers)
         assert response.status == 409
-        assert "Nav2 正在运行" in (await response.json())["message"]
+        assert "3D stack" in (await response.json())["message"]
         assert mapping.calls == []
 
 
@@ -777,7 +778,7 @@ async def test_web_generated_map_bundle_requires_login_and_uses_fixed_map_name()
 
 
 @async_test
-async def test_fixed_goal_waypoints_and_initialpose_operations():
+async def test_confirmed_route_waypoint_and_initialpose_operations():
     module = load_server()
     app, ros, _clock = make_app(module)
     async with TestClient(TestServer(app), cookie_jar=CookieJar(unsafe=True)) as client:
@@ -785,36 +786,33 @@ async def test_fixed_goal_waypoints_and_initialpose_operations():
         headers = {"X-CSRF-Token": data["csrf_token"]}
         await client.post("/api/control/acquire", headers=headers)
 
-        goal = {"x": 1.25, "y": -0.5, "yaw": 1.2}
-        waypoints = [
-            {"x": 1.0, "y": 2.0, "yaw": 0.0},
-            {"x": 3.0, "y": 4.0, "yaw": -1.0},
-        ]
-        assert (
-            await client.post("/api/navigation/goal", headers=headers, json=goal)
-        ).status == 200
-        ros.state_data["nav2_status"] = "IDLE"
+        route = {
+            "route_id": "route-1",
+            "route_sha256": "c" * 64,
+            "bundle_sha256": "a" * 64,
+        }
         assert (
             await client.post(
                 "/api/navigation/waypoints",
                 headers=headers,
-                json={"poses": waypoints},
+                json={"routes": [route]},
             )
         ).status == 200
+        navigation = app[module.NAVIGATION_MANAGER_KEY]
+        navigation.state.update(phase="NAV_READY", ready=True)
         assert (
             await client.post(
-                "/api/localization/initialpose", headers=headers, json=goal
+                "/api/localization/initialpose",
+                headers=headers,
+                json={"x": 1.25, "y": -0.5, "yaw": 1.2},
             )
         ).status == 200
-        assert [call[0] for call in ros.calls if call[0] != "manual"][-3:] == [
-            "navigate_to_pose",
-            "navigate_through_poses",
-            "set_initial_pose",
-        ]
+        assert ("confirm_goal", "route-1", "c" * 64, "a" * 64) in navigation.calls
+        assert ("set_initial_pose", 1.25, -0.5, 1.2) in ros.calls
 
 
 @async_test
-async def test_pose_validation_rejects_nonfinite_out_of_range_and_bad_lists():
+async def test_3d_goal_and_confirmed_route_validation_rejects_bad_values():
     module = load_server()
     app, _ros, _clock = make_app(module)
     async with TestClient(TestServer(app), cookie_jar=CookieJar(unsafe=True)) as client:
@@ -823,30 +821,25 @@ async def test_pose_validation_rejects_nonfinite_out_of_range_and_bad_lists():
         await client.post("/api/control/acquire", headers=headers)
 
         invalid_goals = (
-            {"x": "nan", "y": 0.0, "yaw": 0.0},
-            {"x": 10001.0, "y": 0.0, "yaw": 0.0},
-            {"x": 0.0, "y": 0.0, "yaw": 4.0},
+            {"x": "nan", "y": 0.0, "z": 0.0, "layer": 0},
+            {"x": 0.0, "y": 0.0, "z": float("inf"), "layer": 0},
+            {"x": 0.0, "y": 0.0, "z": 0.0, "layer": -1},
         )
         for payload in invalid_goals:
             response = await client.post(
-                "/api/navigation/goal", headers=headers, json=payload
+                "/api/navigation/goal/preview", headers=headers, json=payload
             )
             assert response.status == 400
 
         empty = await client.post(
             "/api/navigation/waypoints",
             headers=headers,
-            json={"poses": []},
+            json={"routes": []},
         )
         oversized = await client.post(
             "/api/navigation/waypoints",
             headers=headers,
-            json={
-                "poses": [
-                    {"x": float(index), "y": 0.0, "yaw": 0.0}
-                    for index in range(101)
-                ]
-            },
+            json={"routes": [{}, {}]},
         )
         assert empty.status == oversized.status == 400
 
@@ -893,3 +886,128 @@ async def test_api_rate_and_request_body_limits():
             headers={"Content-Type": "application/json"},
         )
         assert oversized.status == 413
+
+
+@async_test
+async def test_pct_preview_and_exact_confirmation_require_auth_csrf_and_lease():
+    module = load_server()
+    navigation = FakeNavigationManager()
+    app, ros, _clock = make_app(module, navigation=navigation)
+    async with TestClient(TestServer(app), cookie_jar=CookieJar(unsafe=True)) as client:
+        payload = {"x": 1.0, "y": 2.0, "z": 0.4, "layer": 2}
+        assert (await client.post("/api/navigation/goal/preview", json=payload)).status == 401
+        _, login_data = await login(client)
+        headers = {"X-CSRF-Token": login_data["csrf_token"]}
+        assert (await client.post("/api/navigation/goal/preview", json=payload)).status == 403
+        assert (
+            await client.post(
+                "/api/navigation/goal/preview", headers=headers, json=payload
+            )
+        ).status == 409
+
+        await client.post("/api/control/acquire", headers=headers)
+        preview_response = await client.post(
+            "/api/navigation/goal/preview", headers=headers, json=payload
+        )
+        assert preview_response.status == 200
+        preview_body = await preview_response.json()
+        assert preview_body["code"] == "goal_preview_ready"
+        preview = preview_body["data"]
+        assert preview["layer"] == 2
+        assert navigation.calls[-1] == ("preview_goal", [1.0, 2.0, 0.4])
+        assert not any(call[0] in {"publish", "authorize", "unfreeze"} for call in ros.calls)
+
+        stale = await client.post(
+            "/api/navigation/goal",
+            headers=headers,
+            json={
+                "route_id": preview["route_id"],
+                "route_sha256": "d" * 64,
+                "bundle_sha256": preview["bundle_sha256"],
+            },
+        )
+        assert stale.status == 409
+        assert (await stale.json())["code"] == "stale_preview"
+
+        confirmed = await client.post(
+            "/api/navigation/goal",
+            headers=headers,
+            json={
+                "route_id": preview["route_id"],
+                "route_sha256": preview["route_sha256"],
+                "bundle_sha256": preview["bundle_sha256"],
+            },
+        )
+        assert confirmed.status == 200
+        assert (await confirmed.json())["code"] == "navigation_started"
+
+
+@async_test
+async def test_mapping_stop_builds_activates_and_starts_3d_stack_without_convert_api():
+    module = load_server()
+    mapping = FakeMappingManager()
+    navigation = FakeNavigationManager()
+    app, _ros, _clock = make_app(
+        module, mapping=mapping, navigation=navigation
+    )
+    async with TestClient(TestServer(app), cookie_jar=CookieJar(unsafe=True)) as client:
+        _, login_data = await login(client)
+        headers = {"X-CSRF-Token": login_data["csrf_token"]}
+        await client.post("/api/control/acquire", headers=headers)
+
+        stopped = await client.post("/api/mapping/stop", headers=headers)
+        assert stopped.status == 200
+        assert (await stopped.json())["code"] == "navigation_ready"
+        assert ("stop_build_and_activate",) in mapping.calls
+        assert ("start", "site-001") in navigation.calls
+        await app[module.CONSOLE_CONTROLLER_KEY].watchdog_once()
+        assert ("mark_localized", "a" * 64) in navigation.calls
+        assert ("mark_scan_healthy",) in navigation.calls
+        assert navigation.state["phase"] == "NAV_READY"
+        assert (await client.post("/api/mapping/convert", headers=headers)).status in {
+            404,
+            405,
+        }
+
+
+@async_test
+async def test_logout_and_expired_lease_cancel_navigation_to_safe_stop():
+    module = load_server()
+    navigation = FakeNavigationManager()
+    navigation.state["phase"] = "NAVIGATING"
+    app, _ros, clock = make_app(module, navigation=navigation)
+    async with TestClient(TestServer(app), cookie_jar=CookieJar(unsafe=True)) as client:
+        _, login_data = await login(client)
+        headers = {"X-CSRF-Token": login_data["csrf_token"]}
+        await client.post("/api/control/acquire", headers=headers)
+        response = await client.post("/api/logout", headers=headers)
+        assert response.status == 200
+        assert ("cancel",) in navigation.calls
+
+    navigation = FakeNavigationManager()
+    navigation.state["phase"] = "NAVIGATING"
+    app, _ros, clock = make_app(module, navigation=navigation)
+    async with TestClient(TestServer(app), cookie_jar=CookieJar(unsafe=True)) as client:
+        _, login_data = await login(client)
+        headers = {"X-CSRF-Token": login_data["csrf_token"]}
+        await client.post("/api/control/acquire", headers=headers)
+        clock.advance(2.01)
+        await app[module.CONSOLE_CONTROLLER_KEY].watchdog_once()
+        assert ("cancel",) in navigation.calls
+
+
+@async_test
+async def test_non_holder_disconnect_does_not_cancel_another_sessions_navigation():
+    module = load_server()
+    navigation = FakeNavigationManager()
+    navigation.state["phase"] = "NAVIGATING"
+    app, _ros, _clock = make_app(module, navigation=navigation)
+    policy = app[module.CONSOLE_POLICY_KEY]
+    holder = policy.login("operator", "test-password-123")
+    observer = policy.login("operator", "test-password-123")
+    policy.acquire_control(holder.session_id)
+
+    await app[module.CONSOLE_CONTROLLER_KEY].disconnect(observer.session_id)
+
+    assert policy.holds_control(holder.session_id)
+    assert ("cancel",) not in navigation.calls

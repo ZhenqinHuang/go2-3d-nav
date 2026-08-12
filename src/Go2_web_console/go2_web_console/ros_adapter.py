@@ -87,7 +87,7 @@ def _valid_path_binding(goal_id, points, bundle_sha) -> bool:
 class DemoRosAdapter:
     """Motion-free adapter for local UI checks and operator training."""
 
-    def __init__(self, *, nav2_status: str = "IDLE") -> None:
+    def __init__(self) -> None:
         self._lock = threading.RLock()
         self._state = {
             "battery_percent": 78,

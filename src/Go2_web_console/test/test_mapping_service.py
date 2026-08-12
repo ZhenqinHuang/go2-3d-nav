@@ -144,6 +144,15 @@ def test_start_rejects_existing_fastlio_before_writing_files(tmp_path, monkeypat
     assert not manager.maps_dir.exists()
 
 
+def test_start_reports_active_3d_navigation_without_nav2_wording(tmp_path):
+    manager = manager_for(tmp_path)
+
+    with pytest.raises(MappingError, match="3D 导航") as error:
+        asyncio.run(manager.start(nav_active=True))
+
+    assert "Nav2" not in str(error.value)
+
+
 def test_wait_for_does_not_block_event_loop(tmp_path):
     manager = manager_for(tmp_path)
 

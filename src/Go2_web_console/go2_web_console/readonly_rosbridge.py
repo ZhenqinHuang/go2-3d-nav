@@ -9,23 +9,14 @@ from typing import Iterable
 
 DEFAULT_TOPIC_ALLOWLIST = frozenset(
     {
-        "/map",
-        "/scan",
         "/tf",
         "/tf_static",
-        "/plan",
-        "/local_plan",
-        "/global_costmap/costmap",
-        "/local_costmap/costmap",
-        "/global_costmap/published_footprint",
-        "/local_costmap/published_footprint",
         "/cloud_registered",
         "/odom",
         "/rosout",
-        "/map/topology",
-        "/navigate_to_pose/_action/status",
-        "/navigate_through_poses/_action/status",
-        "/follow_waypoints/_action/status",
+        "/go2_3d_nav/initial_path",
+        "/go2_3d_nav/planning/bspline",
+        "/go2_3d_nav/execution_frozen",
     }
 )
 

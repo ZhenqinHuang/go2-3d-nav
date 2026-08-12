@@ -285,6 +285,16 @@ class ConsolePolicy:
                 raise ControlLeaseError("control lease required")
             return True
 
+    def holds_control(self, session_id: str) -> bool:
+        with self._lock:
+            self._expire(self._clock())
+            return self._lease_session_id == session_id
+
+    def control_lease_identity(self):
+        with self._lock:
+            self._expire(self._clock())
+            return self._lease_session_id
+
     def authorize_stop_action(self, session_id: str) -> bool:
         self.authenticate(session_id)
         return True

@@ -374,7 +374,7 @@ class MappingManager:
     async def start(self, *, nav_active: bool = False) -> dict:
         async with self._lock():
             if nav_active:
-                raise MappingError("Nav2 正在执行任务，请先取消导航")
+                raise MappingError("3D 导航正在执行任务，请先取消导航")
             if self._fastlio_running():
                 raise MappingError("检测到 FAST-LIO 已运行，请先停止现有定位或建图进程")
 

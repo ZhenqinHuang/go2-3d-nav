@@ -160,7 +160,7 @@ def test_logout_and_disconnect_release_lease_and_zero_manual_command():
         policy.authenticate(first.session_id)
 
 
-def test_nav2_active_rejects_manual_until_navigation_is_idle():
+def test_navigation_active_rejects_manual_until_navigation_is_idle():
     module = load_console()
     clock = FakeClock()
     policy = make_policy(module, clock)
@@ -174,6 +174,19 @@ def test_nav2_active_rejects_manual_until_navigation_is_idle():
 
     policy.set_nav_active(False)
     assert policy.submit_manual(session.session_id, 0.2, 0.0, 0.0)
+
+
+def test_control_lease_identity_can_be_checked_without_being_exposed():
+    module = load_console()
+    clock = FakeClock()
+    policy = make_policy(module, clock)
+    session = login(policy)
+
+    assert not policy.holds_control(session.session_id)
+    policy.acquire_control(session.session_id)
+    assert policy.holds_control(session.session_id)
+    assert not policy.holds_control("another-session")
+    assert "lease_session_id" not in policy.public_state()
 
 
 def test_manual_heartbeat_expiry_returns_zero_but_keeps_lease():
