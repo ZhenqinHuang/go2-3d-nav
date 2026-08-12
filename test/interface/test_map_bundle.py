@@ -1,6 +1,8 @@
 import hashlib
 import importlib.util
+import errno
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -34,6 +36,23 @@ def write_bundle(root: Path, bundle_id: str = "test-map") -> None:
         encoding="utf-8",
     )
     map_bundle.create_manifest(root, bundle_id=bundle_id)
+
+
+THREE_D_PAYLOADS = {
+    "MID360.pcd": b"pcd-data-3d",
+    "tomogram.pickle": b"tomogram-data",
+    "tomogram_metadata.json": b'{"shape":[2,3,4],"resolution":0.2,"center":[0,0,0],"slice_heights":[0.0]}\n',
+    "pct_native_manifest.json": b'{"pct_commit":"35cd73fd82bcd51bc538429294af7646b2a09815"}\n',
+    "global_preview.json": b'{"frame_id":"map","points":[[0,0,0]]}\n',
+    "generation.log": b"PCT build completed\n",
+}
+
+
+def write_3d_bundle(root: Path, bundle_id: str = "site-20260812-001") -> dict:
+    root.mkdir(parents=True, exist_ok=True)
+    for name, content in THREE_D_PAYLOADS.items():
+        (root / name).write_bytes(content)
+    return map_bundle.create_3d_manifest(root, bundle_id=bundle_id)
 
 
 def test_complete_bundle_validates_and_records_sha256(tmp_path):
@@ -110,3 +129,224 @@ def test_localization_and_nav2_defaults_use_only_the_canonical_active_pair():
     assert "/home/nvidia/Go2_Nav_ws/maps/MID360.pcd" in localization
     assert "/home/nvidia/Go2_Nav_ws/maps/MID360_map.yaml" in nav2
     assert "MID360_web_" not in localization + nav2
+
+
+def test_3d_manifest_and_atomic_active_pointer(tmp_path):
+    staging = tmp_path / "staging"
+    maps_root = tmp_path / "maps"
+
+    manifest = write_3d_bundle(staging)
+    active = map_bundle.promote_3d(staging, maps_root)
+
+    assert manifest["schema_version"] == 2
+    assert set(manifest["files"]) == set(map_bundle.REQUIRED_3D_FILES)
+    assert active["active_bundle"] == "site-20260812-001"
+    assert active["bundle_manifest_sha256"] == hashlib.sha256(
+        (maps_root / "bundles/site-20260812-001/bundle_manifest.json").read_bytes()
+    ).hexdigest()
+    assert map_bundle.validate_active_3d(maps_root) == active
+
+
+@pytest.mark.parametrize("failure", ["missing", "empty"])
+def test_3d_manifest_rejects_missing_or_empty_payload(tmp_path, failure):
+    root = tmp_path / "staging"
+    root.mkdir()
+    for name, content in THREE_D_PAYLOADS.items():
+        (root / name).write_bytes(content)
+    target = root / "tomogram.pickle"
+    if failure == "missing":
+        target.unlink()
+    else:
+        target.write_bytes(b"")
+
+    with pytest.raises(map_bundle.BundleError, match="tomogram.pickle"):
+        map_bundle.create_3d_manifest(root, bundle_id="site-1")
+
+
+def test_3d_bundle_rejects_hash_mismatch(tmp_path):
+    write_3d_bundle(tmp_path)
+    (tmp_path / "MID360.pcd").write_bytes(b"pcd-data-XX")
+
+    with pytest.raises(map_bundle.BundleError, match="SHA-256"):
+        map_bundle.validate_3d_bundle(tmp_path)
+
+
+def test_3d_bundle_rejects_symlink_payload(tmp_path):
+    root = tmp_path / "staging"
+    root.mkdir()
+    for name, content in THREE_D_PAYLOADS.items():
+        (root / name).write_bytes(content)
+    (root / "tomogram.pickle").unlink()
+    external = tmp_path / "external.pickle"
+    external.write_bytes(b"tomogram-data")
+    try:
+        (root / "tomogram.pickle").symlink_to(external)
+    except OSError:
+        pytest.skip("symlink creation is unavailable")
+
+    with pytest.raises(map_bundle.BundleError, match="regular file"):
+        map_bundle.create_3d_manifest(root, bundle_id="site-1")
+
+
+@pytest.mark.parametrize("bundle_id", ["../escape", "site/escape", ".hidden"])
+def test_3d_bundle_id_cannot_traverse_paths(tmp_path, bundle_id):
+    root = tmp_path / "staging"
+    root.mkdir()
+    for name, content in THREE_D_PAYLOADS.items():
+        (root / name).write_bytes(content)
+
+    with pytest.raises(map_bundle.BundleError, match="bundle_id"):
+        map_bundle.create_3d_manifest(root, bundle_id=bundle_id)
+
+
+def test_3d_duplicate_bundle_id_preserves_active_pointer(tmp_path):
+    maps_root = tmp_path / "maps"
+    first = tmp_path / "first"
+    duplicate = tmp_path / "duplicate"
+    write_3d_bundle(first, "site-1")
+    map_bundle.promote_3d(first, maps_root)
+    before = (maps_root / "active.json").read_bytes()
+    write_3d_bundle(duplicate, "site-1")
+
+    with pytest.raises(map_bundle.BundleError, match="already exists"):
+        map_bundle.promote_3d(duplicate, maps_root)
+
+    assert (maps_root / "active.json").read_bytes() == before
+
+
+def test_3d_cross_device_move_preserves_active_pointer(tmp_path, monkeypatch):
+    maps_root = tmp_path / "maps"
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    write_3d_bundle(first, "site-1")
+    map_bundle.promote_3d(first, maps_root)
+    before = (maps_root / "active.json").read_bytes()
+    write_3d_bundle(second, "site-2")
+    real_replace = os.replace
+
+    def reject_staging_move(source, target):
+        if Path(source) == second:
+            raise OSError(errno.EXDEV, "cross-device link")
+        return real_replace(source, target)
+
+    monkeypatch.setattr(map_bundle.os, "replace", reject_staging_move)
+
+    with pytest.raises(map_bundle.BundleError, match="cross-device"):
+        map_bundle.promote_3d(second, maps_root)
+
+    assert (maps_root / "active.json").read_bytes() == before
+    assert map_bundle.validate_active_3d(maps_root)["active_bundle"] == "site-1"
+
+
+def test_3d_promotion_has_exact_durability_order(tmp_path):
+    staging = tmp_path / "staging"
+    maps_root = tmp_path / "maps"
+    write_3d_bundle(staging)
+    events = []
+
+    map_bundle.promote_3d(
+        staging,
+        maps_root,
+        durability=lambda kind, path: events.append((kind, Path(path))),
+    )
+
+    expected = [
+        ("file", staging / name)
+        for name in (*map_bundle.REQUIRED_3D_FILES, map_bundle.THREE_D_MANIFEST_NAME)
+    ]
+    expected.extend(
+        [
+            ("directory", staging),
+            ("directory", maps_root / "bundles"),
+            ("file", maps_root / "active.json.tmp"),
+            ("directory", maps_root),
+        ]
+    )
+    assert events == expected
+
+
+@pytest.mark.parametrize(
+    "failure_event",
+    [
+        ("file", "MID360.pcd"),
+        ("directory", "staging"),
+        ("directory", "bundles"),
+        ("file", "active.json.tmp"),
+    ],
+)
+def test_3d_failure_before_pointer_replace_keeps_old_active_bytes(
+    tmp_path, failure_event
+):
+    maps_root = tmp_path / "maps"
+    first = tmp_path / "first"
+    staging = tmp_path / "staging"
+    write_3d_bundle(first, "site-1")
+    map_bundle.promote_3d(first, maps_root)
+    before = (maps_root / "active.json").read_bytes()
+    write_3d_bundle(staging, "site-2")
+
+    def fail_at(kind, path):
+        if (kind, Path(path).name) == failure_event:
+            raise OSError("injected durability failure")
+
+    with pytest.raises(map_bundle.BundleError, match="durability failure"):
+        map_bundle.promote_3d(staging, maps_root, durability=fail_at)
+
+    assert (maps_root / "active.json").read_bytes() == before
+    assert map_bundle.validate_active_3d(maps_root)["active_bundle"] == "site-1"
+
+
+def test_3d_startup_revalidation_accepts_new_pointer_or_fails_closed(tmp_path):
+    maps_root = tmp_path / "maps"
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    write_3d_bundle(first, "site-1")
+    map_bundle.promote_3d(first, maps_root)
+    write_3d_bundle(second, "site-2")
+
+    def fail_after_pointer(kind, path):
+        if kind == "directory" and Path(path) == maps_root:
+            raise OSError("maps fsync failed")
+
+    with pytest.raises(map_bundle.BundleError, match="maps fsync failed"):
+        map_bundle.promote_3d(second, maps_root, durability=fail_after_pointer)
+
+    assert map_bundle.validate_active_3d(maps_root)["active_bundle"] == "site-2"
+    (maps_root / "bundles/site-2/tomogram.pickle").write_bytes(b"tomogram-xxxx")
+    with pytest.raises(map_bundle.BundleError, match="SHA-256"):
+        map_bundle.validate_active_3d(maps_root)
+    assert json.loads((maps_root / "active.json").read_text(encoding="utf-8"))[
+        "active_bundle"
+    ] == "site-2"
+
+
+def test_3d_startup_revalidation_rejects_symlink_maps_root(tmp_path):
+    maps_root = tmp_path / "maps"
+    staging = tmp_path / "staging"
+    alias = tmp_path / "maps-alias"
+    write_3d_bundle(staging)
+    map_bundle.promote_3d(staging, maps_root)
+    try:
+        alias.symlink_to(maps_root, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlink creation is unavailable")
+
+    with pytest.raises(map_bundle.BundleError, match="regular directory"):
+        map_bundle.validate_active_3d(alias)
+
+
+def test_3d_promotion_does_not_delete_another_process_temporary_pointer(tmp_path):
+    maps_root = tmp_path / "maps"
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    write_3d_bundle(first, "site-1")
+    map_bundle.promote_3d(first, maps_root)
+    write_3d_bundle(second, "site-2")
+    temporary = maps_root / "active.json.tmp"
+    temporary.write_bytes(b"other-process")
+
+    with pytest.raises(map_bundle.BundleError):
+        map_bundle.promote_3d(second, maps_root)
+
+    assert temporary.read_bytes() == b"other-process"
+    assert map_bundle.validate_active_3d(maps_root)["active_bundle"] == "site-1"
