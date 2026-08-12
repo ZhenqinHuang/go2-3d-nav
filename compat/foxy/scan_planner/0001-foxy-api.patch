@@ -1,0 +1,105 @@
+diff --git a/src/planner/plan_manage/include/plan_manage/scan_replan_fsm.h b/src/planner/plan_manage/include/plan_manage/scan_replan_fsm.h
+index 55f2130..5b320a4 100644
+--- a/src/planner/plan_manage/include/plan_manage/scan_replan_fsm.h
++++ b/src/planner/plan_manage/include/plan_manage/scan_replan_fsm.h
+@@ -123,11 +123,11 @@ namespace scan_planner
+     /* ROS functions */
+     void execFSMCallback();
+     void checkCollisionCallback();
+-    void rvizGoalCallback(const geometry_msgs::msg::PoseStamped::ConstSharedPtr &msg);
+-    void waypointCallback(const nav_msgs::msg::Path::ConstSharedPtr &msg);
+-    void pathCallback(const nav_msgs::msg::Path::ConstSharedPtr &msg);
+-    void odometryCallback(const nav_msgs::msg::Odometry::ConstSharedPtr &msg);
+-    void go2ExecutionFrozenCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg);
++    void rvizGoalCallback(const geometry_msgs::msg::PoseStamped::SharedPtr msg);
++    void waypointCallback(const nav_msgs::msg::Path::SharedPtr msg);
++    void pathCallback(const nav_msgs::msg::Path::SharedPtr msg);
++    void odometryCallback(const nav_msgs::msg::Odometry::SharedPtr msg);
++    void go2ExecutionFrozenCallback(const std_msgs::msg::Bool::SharedPtr msg);
+ 
+     bool checkCollision();
+ 
+diff --git a/src/planner/plan_manage/src/closed_loop_controller.cpp b/src/planner/plan_manage/src/closed_loop_controller.cpp
+--- a/src/planner/plan_manage/src/closed_loop_controller.cpp
++++ b/src/planner/plan_manage/src/closed_loop_controller.cpp
+@@ -10,7 +10,7 @@
+ #include <rclcpp/rclcpp.hpp>
+ #include <scan_planner_msgs/msg/bspline.hpp>
+ #include <std_msgs/msg/bool.hpp>
+-#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
+-#include <tf2/utils.hpp>
++#include <tf2_geometry_msgs/tf2_geometry_msgs.h>
++#include <tf2/utils.h>
+ 
+ #include "bspline_opt/uniform_bspline.h"
+diff --git a/src/planner/plan_manage/src/go2_kinematic_sim.cpp b/src/planner/plan_manage/src/go2_kinematic_sim.cpp
+--- a/src/planner/plan_manage/src/go2_kinematic_sim.cpp
++++ b/src/planner/plan_manage/src/go2_kinematic_sim.cpp
+@@ -9,6 +9,6 @@
+ #include <rclcpp/rclcpp.hpp>
+ #include <tf2/LinearMath/Quaternion.h>
+-#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
++#include <tf2_geometry_msgs/tf2_geometry_msgs.h>
+ #include <tf2_ros/transform_broadcaster.h>
+ 
+ namespace scan_planner
+diff --git a/src/planner/plan_manage/src/open_loop_controller.cpp b/src/planner/plan_manage/src/open_loop_controller.cpp
+--- a/src/planner/plan_manage/src/open_loop_controller.cpp
++++ b/src/planner/plan_manage/src/open_loop_controller.cpp
+@@ -10,6 +10,6 @@
+ #include <rclcpp/rclcpp.hpp>
+ #include <scan_planner_msgs/msg/bspline.hpp>
+ #include <tf2/LinearMath/Quaternion.h>
+-#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
++#include <tf2_geometry_msgs/tf2_geometry_msgs.h>
+ 
+ #include "bspline_opt/uniform_bspline.h"
+diff --git a/src/planner/plan_manage/src/scan_replan_fsm.cpp b/src/planner/plan_manage/src/scan_replan_fsm.cpp
+index 3870ffc..6738c8c 100644
+--- a/src/planner/plan_manage/src/scan_replan_fsm.cpp
++++ b/src/planner/plan_manage/src/scan_replan_fsm.cpp
+@@ -122,7 +122,7 @@ namespace scan_planner
+     }
+   }
+ 
+-  void SCANReplanFSM::rvizGoalCallback(const geometry_msgs::msg::PoseStamped::ConstSharedPtr &msg)
++  void SCANReplanFSM::rvizGoalCallback(const geometry_msgs::msg::PoseStamped::SharedPtr msg)
+   {
+     if (!msg)
+       return;
+@@ -139,7 +139,7 @@ namespace scan_planner
+     waypointCallback(path);
+   }
+ 
+-  void SCANReplanFSM::waypointCallback(const nav_msgs::msg::Path::ConstSharedPtr &msg)
++  void SCANReplanFSM::waypointCallback(const nav_msgs::msg::Path::SharedPtr msg)
+   {
+     if (!msg || msg->poses.empty())
+     {
+@@ -339,7 +339,7 @@ namespace scan_planner
+     return false;
+   }
+ 
+-  void SCANReplanFSM::pathCallback(const nav_msgs::msg::Path::ConstSharedPtr &msg)
++  void SCANReplanFSM::pathCallback(const nav_msgs::msg::Path::SharedPtr msg)
+   {
+     if (!msg || msg->poses.empty())
+     {
+@@ -387,7 +387,7 @@ namespace scan_planner
+     }
+   }
+ 
+-  void SCANReplanFSM::odometryCallback(const nav_msgs::msg::Odometry::ConstSharedPtr &msg)
++  void SCANReplanFSM::odometryCallback(const nav_msgs::msg::Odometry::SharedPtr msg)
+   {
+     odom_pos_(0) = msg->pose.pose.position.x;
+     odom_pos_(1) = msg->pose.pose.position.y;
+@@ -420,7 +420,7 @@ namespace scan_planner
+     }
+   }
+ 
+-  void SCANReplanFSM::go2ExecutionFrozenCallback(const std_msgs::msg::Bool::ConstSharedPtr &msg)
++  void SCANReplanFSM::go2ExecutionFrozenCallback(const std_msgs::msg::Bool::SharedPtr msg)
+   {
+     go2_execution_frozen_ = msg->data;
+   }

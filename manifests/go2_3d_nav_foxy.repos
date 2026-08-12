@@ -1,0 +1,17 @@
+repositories:
+  src/vendor/kiss_matcher:
+    type: git
+    url: https://github.com/MIT-SPARK/KISS-Matcher.git
+    version: 669fe866b1c612daa3702292571c25dc1bc61c86
+  src/vendor/small_gicp:
+    type: git
+    url: https://github.com/koide3/small_gicp.git
+    version: 8a2d3734f699c042db74ae61d295b0b928163526
+  src/vendor/scan_planner:
+    type: git
+    url: https://github.com/xiaoqi371317/SCAN-Planner-Ros2.git
+    version: 103bce48bd9de783511d20e286c5e6299b79e47a
+  third_party/pct_planner:
+    type: git
+    url: https://github.com/byangw/PCT_planner.git
+    version: 35cd73fd82bcd51bc538429294af7646b2a09815
