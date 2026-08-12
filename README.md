@@ -71,6 +71,9 @@ PCD、PGM 和 YAML 必须来自同一次 FAST-LIO2 建图。三维定位只读�
 
 ## 文档
 
+- [PCT + SCAN 生产 Web 控制台设计](docs/plans/2026-08-12-pct-scan-production-web-console-design.md)
+- [PCT + SCAN 严格 TDD 实施计划](docs/plans/2026-08-12-pct-scan-production-web-console-implementation.md)
+- [开发日志](docs/DEVELOPMENT_LOG.md)
 - [系统架构](docs/architecture.md)
 - [部署与网络](docs/deployment.md)
 - [地图工作流](docs/mapping.md)
@@ -79,6 +82,8 @@ PCD、PGM 和 YAML 必须来自同一次 FAST-LIO2 建图。三维定位只读�
 - [Jetson 后续开发边界](docs/jetson-development-guardrails.md)
 - [2026-08-10 工作日志](docs/work-log-2026-08-10.md)
 - [已确认的整合设计](docs/plans/2026-08-10-go2-navigation-web-integration-design.md)
+
+> 当前代码仍是 Nav2 生产基线；PCT + SCAN 文档描述待实施目标。完成代码、Jetson staging 和实机门禁前，不得把该设计描述为已部署能力。
 
 ## 安全说明
 
