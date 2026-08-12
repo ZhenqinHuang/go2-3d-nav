@@ -76,3 +76,17 @@ def test_feasibility_build_is_staging_only_and_never_launches_motion():
         "ros2 topic pub",
     ):
         assert forbidden not in script
+
+
+def test_feasibility_provenance_declares_a_complete_local_closure():
+    import importlib.util
+
+    path = ROOT / "scripts/3d_nav/feasibility_provenance.py"
+    spec = importlib.util.spec_from_file_location("feasibility_provenance", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    assert not [
+        relative for relative in module.CRITICAL_FILES if not (ROOT / relative).is_file()
+    ]
+    assert set(module.critical_snapshot(ROOT)) == set(module.CRITICAL_FILES)

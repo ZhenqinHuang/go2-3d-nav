@@ -1,5 +1,14 @@
 # 开发日志
 
+## 2026-08-12：PCT/SCAN 生产控制台第一批实现
+
+- `a0e7394`：从已验证可行性分支冻结 PCT/SCAN 来源、Foxy 补丁和回归资产；随后补齐 provenance 工具声明的完整关键文件闭包。
+- `0de2a42`：新增 schema-2 不可变三维地图 bundle、hash 绑定 active 指针、文件与目录 `fsync` 顺序及启动重校验；保留 schema-1 兼容路径。
+- `68bbfab`：拆分 Tomogram build 与只读 route query，共享既有 offline driver 的坐标、原生 closure 和 hash 逻辑。
+- 独立只读审查后增加：全路线几何/地图/高度校验、规划后 bundle 二次校验、PCD 单次不可变快照、metadata 交叉 hash、唯一 active 临时指针、dirty PCT 审计 manifest 门禁、最终取消检查和 Windows Git Bash 明确选择。
+- 本批最终本地 Python 回归：`355 passed`。现有 `python scripts/map_bundle.py validate maps` 继续通过。
+- 未连接或修改 Jetson，未启动 ROS 节点、导航、systemd 或任何运动接口。现场 dirty PCT 审计 manifest 只能在 Task 15 经新授权后生成。
+
 本日志按仓库提交、设计文档和已保存的验证报告整理，并区分设计、代码完成、Jetson staging、服务切换和实机验收。早期条目用于说明技术演进，不代表当前版本仍采用相同实现，也不替代现行门禁。没有保存证据的步骤不得标记为完成；日志不得记录密码、token 或其他凭据。
 
 ## 2026-04-18 至 2026-04-24：MID360 与 FAST-LIO2 基础链路

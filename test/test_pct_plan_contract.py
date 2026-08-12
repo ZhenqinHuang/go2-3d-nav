@@ -62,11 +62,13 @@ def validated_bundle(digest="a" * 64, *, layers=2):
             "resolution": 0.2,
             "map_dim": [20, 20],
             "n_layers": layers,
+            "slice_h0": 0.0,
+            "slice_dh": 0.2,
             "scene": "Building",
         },
         "native_manifest": {
             "pct_commit": "35cd73fd82bcd51bc538429294af7646b2a09815",
-            "artifacts": [],
+            "artifacts": [{"resolved_path": "/pct/lib.so", "size": 1, "sha256": "c" * 64}],
         },
     }
 
@@ -77,7 +79,7 @@ def configure_plan(module, monkeypatch, record):
         "validate_pct_bundle",
         lambda root, expected_manifest_sha256: record,
     )
-    monkeypatch.setattr(module, "verify_pct_checkout", lambda root: None)
+    monkeypatch.setattr(module, "verify_pct_checkout", lambda root, audit=None: None)
     monkeypatch.setattr(
         module, "verify_native_manifest_unchanged", lambda root, manifest: None
     )
@@ -126,6 +128,16 @@ def test_plan_rejects_out_of_bounds_layer(tmp_path, monkeypatch):
         )
 
 
+def test_plan_binds_endpoint_heights_to_requested_layers(tmp_path, monkeypatch):
+    module = load_module("pct_plan_route", PLAN_SCRIPT)
+    active = active_record(module, tmp_path)
+    configure_plan(module, monkeypatch, validated_bundle())
+    FakePlanner.route = np.asarray([[0.0, 0.0, 0.4], [1.0, 0.0, 0.1]])
+
+    with pytest.raises(ValueError, match="start layer"):
+        module.plan_route(active, start=[0.0, 0.0], goal=[1.0, 0.0])
+
+
 def test_plan_rejects_stale_bundle_sha(tmp_path, monkeypatch):
     module = load_module("pct_plan_route", PLAN_SCRIPT)
     active = active_record(module, tmp_path, digest="a" * 64)
@@ -165,6 +177,55 @@ def test_plan_rejects_route_for_a_different_goal(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="goal"):
         module.plan_route(active, start=[0.0, 0.0], goal=[1.0, 0.0])
+
+
+@pytest.mark.parametrize(
+    "route,error",
+    [
+        (np.asarray([[0.0, 0.0, 0.1], [3.0, 0.0, 0.1]]), "segment"),
+        (np.asarray([[0.0, 0.0, 0.1], [1.9, 0.0, 0.1], [0.5, 0.0, 0.1]]), "map"),
+        (np.asarray([[0.0, 0.0, 0.1], [1.0, 0.0, 1.0]]), "height"),
+    ],
+)
+def test_plan_rejects_unsafe_route_geometry(tmp_path, monkeypatch, route, error):
+    module = load_module("pct_plan_route", PLAN_SCRIPT)
+    active = active_record(module, tmp_path)
+    record = validated_bundle()
+    if error == "map":
+        record["metadata"]["map_dim"] = [10, 10]
+    elif error == "segment":
+        record["metadata"]["map_dim"] = [40, 40]
+    configure_plan(module, monkeypatch, record)
+    FakePlanner.route = route
+
+    with pytest.raises(ValueError, match=error):
+        module.plan_route(
+            active,
+            start=route[0, :2].tolist(),
+            goal=route[-1, :2].tolist(),
+        )
+
+
+def test_plan_revalidates_bundle_after_native_planning(tmp_path, monkeypatch):
+    module = load_module("pct_plan_route", PLAN_SCRIPT)
+    active = active_record(module, tmp_path)
+    record = validated_bundle()
+    calls = 0
+
+    def validate(root, expected):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise ValueError("Tomogram SHA-256 mismatch after planning")
+        return record
+
+    configure_plan(module, monkeypatch, record)
+    monkeypatch.setattr(module, "validate_pct_bundle", validate)
+    FakePlanner.route = np.asarray([[0.0, 0.0, 0.1], [1.0, 0.0, 0.1]])
+
+    with pytest.raises(ValueError, match="after planning"):
+        module.plan_route(active, start=[0.0, 0.0], goal=[1.0, 0.0])
+    assert calls == 2
 
 
 def test_plan_rejects_mutated_native_closure(tmp_path, monkeypatch):
@@ -224,7 +285,7 @@ def write_bundle(root):
         "pct_native_manifest.json": json.dumps(
             {
                 "pct_commit": "35cd73fd82bcd51bc538429294af7646b2a09815",
-                "artifacts": [],
+                "artifacts": [{"resolved_path":"/pct/lib.so","size":1,"sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}],
             }
         ).encode(),
         "global_preview.json": b'{"frame_id":"map","points":[]}',
@@ -232,6 +293,19 @@ def write_bundle(root):
     }
     for name, data in payloads.items():
         (root / name).write_bytes(data)
+    metadata_path = root / "tomogram_metadata.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata.update(
+        {
+            "frame_id": "map",
+            "pct_commit": "35cd73fd82bcd51bc538429294af7646b2a09815",
+            "pcd_sha256": hashlib.sha256((root / "MID360.pcd").read_bytes()).hexdigest(),
+            "native_manifest_sha256": hashlib.sha256(
+                (root / "pct_native_manifest.json").read_bytes()
+            ).hexdigest(),
+        }
+    )
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
     map_bundle.create_3d_manifest(root, bundle_id="site-1")
     return hashlib.sha256((root / "bundle_manifest.json").read_bytes()).hexdigest()
 
@@ -263,7 +337,7 @@ def test_pct_bundle_validator_rejects_missing_cuda_and_wrong_commit(tmp_path):
     metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
     digest = rebind_bundle(root)
 
-    with pytest.raises(ValueError, match="CUDA"):
+    with pytest.raises(ValueError, match="CUDA|runtime"):
         module.validate_pct_bundle(root, digest)
 
     metadata["runtime"]["cuda_runtime"] = "11040"
@@ -272,6 +346,10 @@ def test_pct_bundle_validator_rejects_missing_cuda_and_wrong_commit(tmp_path):
     native = json.loads(native_path.read_text())
     native["pct_commit"] = "wrong"
     native_path.write_text(json.dumps(native), encoding="utf-8")
+    metadata["native_manifest_sha256"] = hashlib.sha256(
+        native_path.read_bytes()
+    ).hexdigest()
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
     digest = rebind_bundle(root)
     with pytest.raises(ValueError, match="PCT commit"):
         module.validate_pct_bundle(root, digest)
@@ -291,6 +369,7 @@ def test_plan_source_never_rebuilds_or_exposes_motion():
     assert "loadTomogram" in text
     assert "point2map" not in text
     assert 'Path("/home/nvidia/PCT_planner")' in text
+    assert 'Path("/home/nvidia/Go2_Nav_ws/config/3d_nav/pct_runtime_audit.json")' in text
     assert "configure_native_environment" in text
     for forbidden in ("rclpy", "/cmd_vel", "/lowcmd", "/api/sport/request"):
         assert forbidden not in text

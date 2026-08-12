@@ -41,8 +41,8 @@ def write_bundle(root: Path, bundle_id: str = "test-map") -> None:
 THREE_D_PAYLOADS = {
     "MID360.pcd": b"pcd-data-3d",
     "tomogram.pickle": b"tomogram-data",
-    "tomogram_metadata.json": b'{"shape":[2,3,4],"resolution":0.2,"center":[0,0,0],"slice_heights":[0.0]}\n',
-    "pct_native_manifest.json": b'{"pct_commit":"35cd73fd82bcd51bc538429294af7646b2a09815"}\n',
+    "tomogram_metadata.json": b'{"shape":[5,2,3,4],"resolution":0.2,"center":[0,0],"map_dim":[3,4],"n_layers":2,"slice_h0":0.2,"slice_dh":0.2,"frame_id":"map","scene":"Building","runtime":{"python":"3.10","numpy":"1","open3d":"1","cupy":"1","cuda_runtime":"11040"},"pct_commit":"35cd73fd82bcd51bc538429294af7646b2a09815","pcd_sha256":"8b7df2564a533aaaffb6c56105e23ca082683365966d257ee02eb361c23d0336","native_manifest_sha256":"dc5e4220e2642e6e714b6edc155d5441d63b98477fd188263b06856f1f76890f"}\n',
+    "pct_native_manifest.json": b'{"pct_commit":"35cd73fd82bcd51bc538429294af7646b2a09815","artifacts":[{"resolved_path":"/pct/lib.so","size":1,"sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}]}\n',
     "global_preview.json": b'{"frame_id":"map","points":[[0,0,0]]}\n',
     "generation.log": b"PCT build completed\n",
 }
@@ -258,7 +258,7 @@ def test_3d_promotion_has_exact_durability_order(tmp_path):
         [
             ("directory", staging),
             ("directory", maps_root / "bundles"),
-            ("file", maps_root / "active.json.tmp"),
+            ("file", events[-2][1]),
             ("directory", maps_root),
         ]
     )
@@ -286,7 +286,12 @@ def test_3d_failure_before_pointer_replace_keeps_old_active_bytes(
     write_3d_bundle(staging, "site-2")
 
     def fail_at(kind, path):
-        if (kind, Path(path).name) == failure_event:
+        name = Path(path).name
+        if failure_event == ("file", "active.json.tmp"):
+            matched = kind == "file" and name.startswith(".active.json.")
+        else:
+            matched = (kind, name) == failure_event
+        if matched:
             raise OSError("injected durability failure")
 
     with pytest.raises(map_bundle.BundleError, match="durability failure"):
@@ -345,8 +350,60 @@ def test_3d_promotion_does_not_delete_another_process_temporary_pointer(tmp_path
     temporary = maps_root / "active.json.tmp"
     temporary.write_bytes(b"other-process")
 
-    with pytest.raises(map_bundle.BundleError):
-        map_bundle.promote_3d(second, maps_root)
+    promoted = map_bundle.promote_3d(second, maps_root)
 
     assert temporary.read_bytes() == b"other-process"
-    assert map_bundle.validate_active_3d(maps_root)["active_bundle"] == "site-1"
+    assert promoted["active_bundle"] == "site-2"
+
+
+def test_3d_promotion_uses_unique_pointer_temporary_after_crash_debris(tmp_path):
+    maps_root = tmp_path / "maps"
+    staging = tmp_path / "staging"
+    maps_root.mkdir()
+    debris = maps_root / "active.json.tmp"
+    debris.write_bytes(b"crash-debris")
+    write_3d_bundle(staging)
+
+    result = map_bundle.promote_3d(staging, maps_root)
+
+    assert result["active_bundle"] == "site-20260812-001"
+    assert debris.read_bytes() == b"crash-debris"
+
+
+def test_3d_bundle_rejects_cross_hash_and_semantic_mismatch(tmp_path):
+    root = tmp_path / "bundle"
+    write_3d_bundle(root)
+    metadata_path = root / "tomogram_metadata.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata.update(
+        {
+            "frame_id": "odom",
+            "pcd_sha256": "0" * 64,
+            "native_manifest_sha256": "1" * 64,
+        }
+    )
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    map_bundle.create_3d_manifest(root, bundle_id="site-20260812-001")
+
+    with pytest.raises(map_bundle.BundleError, match="frame_id|PCD|native"):
+        map_bundle.validate_3d_bundle(root)
+
+
+def test_3d_bundle_requires_pinned_runtime_and_nonempty_native_closure(tmp_path):
+    root = tmp_path / "bundle"
+    write_3d_bundle(root)
+    native_path = root / "pct_native_manifest.json"
+    native = json.loads(native_path.read_text(encoding="utf-8"))
+    native["artifacts"] = []
+    native_path.write_text(json.dumps(native), encoding="utf-8")
+    metadata_path = root / "tomogram_metadata.json"
+    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    metadata["runtime"].pop("cupy")
+    metadata["native_manifest_sha256"] = hashlib.sha256(
+        native_path.read_bytes()
+    ).hexdigest()
+    metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    map_bundle.create_3d_manifest(root, bundle_id="site-20260812-001")
+
+    with pytest.raises(map_bundle.BundleError, match="runtime|closure"):
+        map_bundle.validate_3d_bundle(root)

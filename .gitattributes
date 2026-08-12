@@ -1,1 +1,2 @@
 maps/MID360_map.yaml text eol=lf
+compat/foxy/**/*.patch whitespace=-blank-at-eol

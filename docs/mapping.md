@@ -56,7 +56,7 @@ maps/
 
 生成器只在 staging 中写文件。完成后依次校验所有固定文件与 SHA-256，
 `fsync` 每个文件和 staging 目录，原子移动为 `bundles/<bundle_id>`，
-`fsync` bundles 目录，再写入并 `fsync` `active.json.tmp`、原子替换
+`fsync` bundles 目录，再写入并 `fsync` 同目录唯一临时指针、原子替换
 `active.json`，最后 `fsync` maps 目录。跨文件系统移动、重复 bundle ID、
 符号链接、额外文件或任一空文件都会拒绝激活；指针替换前发生错误时旧
 `active.json` 保持逐字节不变。

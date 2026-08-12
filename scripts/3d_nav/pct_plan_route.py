@@ -35,6 +35,9 @@ from validate_pct_bundle import validate_pct_bundle  # noqa: E402
 
 sys.dont_write_bytecode = True
 PRODUCTION_PCT_ROOT = Path("/home/nvidia/PCT_planner")
+PRODUCTION_PCT_AUDIT = Path("/home/nvidia/Go2_Nav_ws/config/3d_nav/pct_runtime_audit.json")
+MAX_SEGMENT_M = 2.0
+MAX_ROUTE_LENGTH_M = 1000.0
 
 
 class ActiveBundle(NamedTuple):
@@ -86,7 +89,7 @@ def plan_route(
 
     pct_root = Path(active_bundle.pct_root).resolve(strict=True)
     configure_native_environment(pct_root)
-    verify_pct_checkout(pct_root)
+    verify_pct_checkout(pct_root, PRODUCTION_PCT_AUDIT)
     verify_native_manifest_unchanged(pct_root, bound["native_manifest"])
     tomography_paths = [
         str(pct_root / "tomography/scripts"),
@@ -106,6 +109,11 @@ def plan_route(
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     check_cancelled(cancelled)
     verify_native_manifest_unchanged(pct_root, bound["native_manifest"])
+    rebound = validate_pct_bundle(
+        active_bundle.root, active_bundle.manifest_sha256
+    )
+    if rebound["manifest_sha256"] != bound["manifest_sha256"]:
+        raise ValueError("active bundle changed during planning")
 
     if route is None:
         return {
@@ -134,6 +142,31 @@ def plan_route(
         raise ValueError("route start error exceeds limit")
     if math.dist(points[-1][:2], goal) > 0.5:
         raise ValueError("route goal error exceeds limit")
+    layer_tolerance = metadata["slice_dh"] * 0.5 + 1e-9
+    expected_start_z = metadata["slice_h0"] + start_layer * metadata["slice_dh"]
+    expected_goal_z = metadata["slice_h0"] + goal_layer * metadata["slice_dh"]
+    if abs(points[0][2] - expected_start_z) > layer_tolerance:
+        raise ValueError("route start layer height does not match request")
+    if abs(points[-1][2] - expected_goal_z) > layer_tolerance:
+        raise ValueError("route goal layer height does not match request")
+    segments = [
+        math.dist(left, right) for left, right in zip(points, points[1:])
+    ]
+    if max(segments) > MAX_SEGMENT_M:
+        raise ValueError("route segment exceeds limit")
+    if sum(segments) > MAX_ROUTE_LENGTH_M:
+        raise ValueError("route total length exceeds limit")
+    for point in points:
+        try:
+            require_request_in_bounds(
+                point[:2], point[:2], 0, 0, metadata
+            )
+        except ValueError as exc:
+            raise ValueError("route point is outside the tomogram map") from exc
+    minimum_height = metadata["slice_h0"] - metadata["slice_dh"]
+    maximum_height = metadata["slice_h0"] + metadata["n_layers"] * metadata["slice_dh"]
+    if any(not minimum_height <= point[2] <= maximum_height for point in points):
+        raise ValueError("route height is outside the Tomogram layers")
     route_binding = {
         "bundle_sha256": active_bundle.manifest_sha256,
         "start": start,
@@ -142,6 +175,7 @@ def plan_route(
         "goal_layer": goal_layer,
         "points": points,
     }
+    check_cancelled(cancelled)
     return {
         "status": "reachable",
         "bundle_sha256": active_bundle.manifest_sha256,
@@ -206,6 +240,7 @@ def main(argv=None) -> int:
                 cancelled=lambda: cancelled,
             )
             print(f"PCT route query completed: {result['status']}")
+        check_cancelled(lambda: cancelled)
         atomic_json(args.output, result)
         code = 0
     except Cancelled as exc:

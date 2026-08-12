@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 import errno
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -20,6 +21,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import secrets
 from typing import Callable
 
 
@@ -37,6 +39,7 @@ REQUIRED_3D_FILES = (
 THREE_D_MANIFEST_NAME = "bundle_manifest.json"
 THREE_D_ALL_FILES = (*REQUIRED_3D_FILES, THREE_D_MANIFEST_NAME)
 ACTIVE_3D_NAME = "active.json"
+PINNED_PCT_COMMIT = "35cd73fd82bcd51bc538429294af7646b2a09815"
 DurabilityHelper = Callable[[str, Path], None]
 
 
@@ -189,6 +192,57 @@ def validate_3d_bundle(root: Path | str) -> dict:
             raise BundleError(f"size mismatch for {name}")
         if record.get("sha256") != _sha256(path):
             raise BundleError(f"SHA-256 mismatch for {name}")
+    metadata = _load_json_file(root / "tomogram_metadata.json", "Tomogram metadata")
+    native = _load_json_file(root / "pct_native_manifest.json", "PCT native manifest")
+    if metadata.get("frame_id") != "map":
+        raise BundleError("Tomogram metadata frame_id must be map")
+    if metadata.get("pcd_sha256") != records["MID360.pcd"]["sha256"]:
+        raise BundleError("Tomogram metadata PCD SHA-256 mismatch")
+    if metadata.get("native_manifest_sha256") != records["pct_native_manifest.json"]["sha256"]:
+        raise BundleError("Tomogram metadata native manifest SHA-256 mismatch")
+    if (
+        metadata.get("pct_commit") != PINNED_PCT_COMMIT
+        or native.get("pct_commit") != PINNED_PCT_COMMIT
+    ):
+        raise BundleError("Tomogram metadata PCT commit mismatch")
+    runtime = metadata.get("runtime")
+    if not isinstance(runtime, dict) or any(
+        runtime.get(name) in (None, "", "None")
+        for name in ("python", "numpy", "open3d", "cupy", "cuda_runtime")
+    ):
+        raise BundleError("Tomogram runtime metadata is incomplete")
+    artifacts = native.get("artifacts")
+    if not isinstance(artifacts, list) or not artifacts:
+        raise BundleError("PCT native artifact closure must be nonempty")
+    for artifact in artifacts:
+        if (
+            not isinstance(artifact, dict)
+            or not isinstance(artifact.get("resolved_path"), str)
+            or not artifact["resolved_path"]
+            or type(artifact.get("size")) is not int
+            or artifact["size"] <= 0
+            or not isinstance(artifact.get("sha256"), str)
+            or re.fullmatch(r"[0-9a-f]{64}", artifact["sha256"]) is None
+        ):
+            raise BundleError("PCT native artifact closure record is invalid")
+    shape = metadata.get("shape")
+    map_dim = metadata.get("map_dim")
+    if (
+        not isinstance(shape, list)
+        or len(shape) != 4
+        or not all(type(item) is int and item > 0 for item in shape)
+        or not isinstance(map_dim, list)
+        or len(map_dim) != 2
+        or shape[1] != metadata.get("n_layers")
+        or shape[2:] != map_dim
+    ):
+        raise BundleError("Tomogram metadata shape is inconsistent")
+    for name in ("resolution", "slice_h0", "slice_dh"):
+        value = metadata.get(name)
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+            raise BundleError(f"Tomogram metadata {name} is invalid")
+    if metadata["resolution"] <= 0 or metadata["slice_dh"] <= 0:
+        raise BundleError("Tomogram metadata resolution and slice_dh must be positive")
     return manifest
 
 
@@ -246,7 +300,9 @@ def promote_3d(
     if staging.stat().st_dev != bundles_root.stat().st_dev:
         raise BundleError("cross-device 3D map promotion is not supported")
 
-    active_temporary = maps_root / f"{ACTIVE_3D_NAME}.tmp"
+    active_temporary = maps_root / (
+        f".{ACTIVE_3D_NAME}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+    )
     pointer_replaced = False
     temporary_written = False
     try:

@@ -42,6 +42,7 @@ from pct_runtime import (  # noqa: E402
 
 sys.dont_write_bytecode = True
 PRODUCTION_PCT_ROOT = Path("/home/nvidia/PCT_planner")
+PRODUCTION_PCT_AUDIT = Path("/home/nvidia/Go2_Nav_ws/config/3d_nav/pct_runtime_audit.json")
 
 
 class BuildRequest(NamedTuple):
@@ -89,7 +90,7 @@ def build_tomogram(request: BuildRequest, *, modules=None) -> dict:
     pct_root = Path(request.pct_root).resolve(strict=True)
     pcd_path = Path(request.pcd).resolve(strict=True)
     configure_native_environment(pct_root)
-    verify_pct_checkout(pct_root)
+    verify_pct_checkout(pct_root, PRODUCTION_PCT_AUDIT)
     modules = modules or _runtime_modules()
     runtime = runtime_versions(modules.np, modules.o3d, modules.cp)
     require_runtime_metadata(runtime)
@@ -102,12 +103,13 @@ def build_tomogram(request: BuildRequest, *, modules=None) -> dict:
             scene_cfg, request.scene, request.ground_height
         )
         parameters = scene_parameters(scene_cfg)
-        cloud = modules.o3d.io.read_point_cloud(str(pcd_path))
+        snapshot_path = output_dir / "MID360.pcd"
+        atomic_bytes(snapshot_path, pcd_path.read_bytes())
+        cloud = modules.o3d.io.read_point_cloud(str(snapshot_path))
         points = _require_finite_points(modules.np, cloud)
         check_cancelled(request.cancelled)
 
-        pcd_digest = sha256(pcd_path)
-        atomic_bytes(output_dir / "MID360.pcd", pcd_path.read_bytes())
+        pcd_digest = sha256(snapshot_path)
         native_path, native_snapshot = write_native_manifest(pct_root, output_dir)
         native_target = output_dir / "pct_native_manifest.json"
         native_path.replace(native_target)
@@ -186,6 +188,7 @@ def build_tomogram(request: BuildRequest, *, modules=None) -> dict:
         atomic_json(output_dir / "global_preview.json", preview)
         print("PCT Tomogram build completed")
 
+    check_cancelled(request.cancelled)
     return {
         "status": "ready",
         "pcd_sha256": pcd_digest,
@@ -238,6 +241,7 @@ def main(argv=None) -> int:
                 cancelled=lambda: cancelled,
             )
         )
+        check_cancelled(lambda: cancelled)
         code = 0
     except Cancelled as exc:
         result = {"status": "cancelled", "error": str(exc)}

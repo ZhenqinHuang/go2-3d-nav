@@ -345,10 +345,12 @@ def test_driver_uses_only_pure_upstream_apis_and_explicit_layers():
 
 
 def test_expected_status_is_mandatory_before_runner_output_or_driver_invocation(tmp_path):
-    bash = shutil.which("bash")
-    if bash is None and os.name == "nt":
+    bash = None
+    if os.name == "nt":
         candidate = Path("C:/Program Files/Git/bin/bash.exe")
         bash = str(candidate) if candidate.is_file() else None
+    if bash is None:
+        bash = shutil.which("bash")
     if bash is None:
         pytest.skip("bash is required for the shell contract check")
     output_dir = tmp_path / "must-not-exist"
@@ -496,10 +498,12 @@ def test_ground_height_override_changes_only_scene_ground_h():
 
 
 def test_runner_rejects_nonfinite_and_duplicate_ground_height_before_output(tmp_path):
-    bash = shutil.which("bash")
-    if bash is None and os.name == "nt":
+    bash = None
+    if os.name == "nt":
         candidate = Path("C:/Program Files/Git/bin/bash.exe")
         bash = str(candidate) if candidate.is_file() else None
+    if bash is None:
+        bash = shutil.which("bash")
     if bash is None:
         pytest.skip("bash is required for the shell contract check")
     shim_dir = tmp_path / "bin"

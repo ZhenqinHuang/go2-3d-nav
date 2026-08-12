@@ -39,7 +39,25 @@ def check_cancelled(callback) -> None:
         raise Cancelled("PCT operation cancelled")
 
 
-def verify_pct_checkout(pct_root: Path | str) -> None:
+def _source_tree_sha256(pct_root: Path) -> str:
+    digest = hashlib.sha256()
+    for path in sorted(pct_root.rglob("*")):
+        relative = path.relative_to(pct_root)
+        if relative.parts and relative.parts[0] == ".git":
+            continue
+        if path.is_symlink():
+            digest.update(b"L\0" + relative.as_posix().encode() + b"\0")
+            digest.update(os.readlink(path).encode() + b"\0")
+        elif path.is_file():
+            digest.update(b"F\0" + relative.as_posix().encode() + b"\0")
+            digest.update(str(path.stat().st_size).encode() + b"\0")
+            digest.update(sha256(path).encode() + b"\0")
+    return digest.hexdigest()
+
+
+def verify_pct_checkout(
+    pct_root: Path | str, audit_manifest: Path | str | None = None
+) -> None:
     pct_root = Path(pct_root).resolve(strict=True)
     commit = subprocess.run(
         ["git", "-C", str(pct_root), "rev-parse", "HEAD"],
@@ -55,8 +73,25 @@ def verify_pct_checkout(pct_root: Path | str) -> None:
         capture_output=True,
         check=False,
     )
-    if status.returncode != 0 or status.stdout:
-        raise ValueError("pinned PCT checkout is mutable")
+    if status.returncode != 0:
+        raise ValueError("could not inspect pinned PCT checkout")
+    if not status.stdout:
+        return
+    if audit_manifest is None:
+        raise ValueError("modified PCT checkout requires an audited manifest")
+    try:
+        audit = json.loads(Path(audit_manifest).read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ValueError("modified PCT checkout audit manifest is unavailable") from exc
+    status_sha = hashlib.sha256(status.stdout.encode("utf-8")).hexdigest()
+    if (
+        not isinstance(audit, dict)
+        or audit.get("schema_version") != 1
+        or audit.get("pct_commit") != PINNED_COMMIT
+        or audit.get("git_status_sha256") != status_sha
+        or audit.get("source_tree_sha256") != _source_tree_sha256(pct_root)
+    ):
+        raise ValueError("modified PCT checkout does not match its audit manifest")
 
 
 def configure_native_environment(pct_root: Path | str) -> str:

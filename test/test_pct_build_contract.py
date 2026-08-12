@@ -93,7 +93,7 @@ def request(module, tmp_path, *, cancelled=lambda: False):
 
 
 def configure_valid_runtime(module, monkeypatch):
-    monkeypatch.setattr(module, "verify_pct_checkout", lambda root: None)
+    monkeypatch.setattr(module, "verify_pct_checkout", lambda root, audit=None: None)
     monkeypatch.setattr(
         module,
         "import_tomography",
@@ -175,7 +175,7 @@ def test_build_rejects_wrong_pct_commit(tmp_path, monkeypatch):
     monkeypatch.setattr(
         module,
         "verify_pct_checkout",
-        lambda root: (_ for _ in ()).throw(ValueError("PCT commit mismatch")),
+        lambda root, audit=None: (_ for _ in ()).throw(ValueError("PCT commit mismatch")),
     )
 
     with pytest.raises(ValueError, match="PCT commit"):
@@ -207,10 +207,32 @@ def test_build_cancellation_is_distinct(tmp_path, monkeypatch):
         )
 
 
+def test_build_reads_source_pcd_once_before_using_immutable_snapshot(
+    tmp_path, monkeypatch
+):
+    module = load_build_module()
+    configure_valid_runtime(module, monkeypatch)
+    build_request = request(module, tmp_path)
+    reads = 0
+    real_read_bytes = Path.read_bytes
+
+    def tracked_read(path):
+        nonlocal reads
+        if path == build_request.pcd:
+            reads += 1
+        return real_read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", tracked_read)
+    module.build_tomogram(build_request, modules=fake_modules())
+
+    assert reads == 1
+
+
 def test_build_cli_is_json_only_and_has_no_goal_or_ros_surface():
     text = SCRIPT.read_text(encoding="utf-8")
     assert "point2map" in text
     assert 'Path("/home/nvidia/PCT_planner")' in text
+    assert 'Path("/home/nvidia/Go2_Nav_ws/config/3d_nav/pct_runtime_audit.json")' in text
     assert "configure_native_environment" in text
     assert "--goal" not in text
     assert "TomogramPlanner" not in text

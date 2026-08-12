@@ -62,11 +62,15 @@ def validate_pct_bundle(
     metadata = _json_object(root / "tomogram_metadata.json", "Tomogram metadata")
     native = _json_object(root / "pct_native_manifest.json", "PCT native manifest")
     runtime = metadata.get("runtime")
-    if not isinstance(runtime, dict) or runtime.get("cuda_runtime") in (None, ""):
-        raise ValueError("CUDA runtime metadata is missing")
+    if not isinstance(runtime, dict) or any(
+        runtime.get(name) in (None, "", "None")
+        for name in ("python", "numpy", "open3d", "cupy", "cuda_runtime")
+    ):
+        raise ValueError("CUDA and Python runtime metadata are incomplete")
     if native.get("pct_commit") != PINNED_COMMIT:
         raise ValueError("PCT commit does not match the pinned commit")
-    if not isinstance(native.get("artifacts"), list):
+    artifacts = native.get("artifacts")
+    if not isinstance(artifacts, list) or not artifacts:
         raise ValueError("native artifact closure is missing")
     if metadata.get("scene") not in ("Spiral", "Building", "Plaza"):
         raise ValueError("Tomogram metadata scene is invalid")

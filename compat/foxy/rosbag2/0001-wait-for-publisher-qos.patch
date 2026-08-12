@@ -1,0 +1,160 @@
+diff --git a/rosbag2_transport/src/rosbag2_transport/recorder.cpp b/rosbag2_transport/src/rosbag2_transport/recorder.cpp
+index 61dac1fe..e3e3d42e 100644
+--- a/rosbag2_transport/src/rosbag2_transport/recorder.cpp
++++ b/rosbag2_transport/src/rosbag2_transport/recorder.cpp
+@@ -130,24 +130,30 @@ void Recorder::subscribe_topics(
+   const std::unordered_map<std::string, std::string> & topics_and_types)
+ {
+   for (const auto & topic_with_type : topics_and_types) {
++    const auto endpoints = node_->get_publishers_info_by_topic(topic_with_type.first);
++    if (endpoints.empty()) {
++      continue;
++    }
+     subscribe_topic(
+       {
+         topic_with_type.first,
+         topic_with_type.second,
+         serialization_format_,
+-        serialized_offered_qos_profiles_for_topic(topic_with_type.first)
+-      });
++        serialized_offered_qos_profiles_for_topic(endpoints)
++      },
++      subscription_qos_for_topic(topic_with_type.first, endpoints));
+   }
+ }
+ 
+-void Recorder::subscribe_topic(const rosbag2_storage::TopicMetadata & topic)
++void Recorder::subscribe_topic(
++  const rosbag2_storage::TopicMetadata & topic,
++  const rclcpp::QoS & subscription_qos)
+ {
+   // Need to create topic in writer before we are trying to create subscription. Since in
+   // callback for subscription we are calling writer_->write(bag_message); and it could happened
+   // that callback called before we reached out the line: writer_->create_topic(topic)
+   writer_->create_topic(topic);
+ 
+-  Rosbag2QoS subscription_qos{subscription_qos_for_topic(topic.name)};
+   auto subscription = create_subscription(topic.name, topic.type, subscription_qos);
+   if (subscription) {
+     subscriptions_.insert({topic.name, subscription});
+@@ -200,24 +206,26 @@ void Recorder::record_messages() const
+   spin(node_);
+ }
+ 
+-std::string Recorder::serialized_offered_qos_profiles_for_topic(const std::string & topic_name)
++std::string Recorder::serialized_offered_qos_profiles_for_topic(
++  const std::vector<rclcpp::TopicEndpointInfo> & endpoints)
+ {
+   YAML::Node offered_qos_profiles;
+-  auto endpoints = node_->get_publishers_info_by_topic(topic_name);
+   for (const auto & info : endpoints) {
+     offered_qos_profiles.push_back(Rosbag2QoS(info.qos_profile()));
+   }
+   return YAML::Dump(offered_qos_profiles);
+ }
+ 
+-rclcpp::QoS Recorder::subscription_qos_for_topic(const std::string & topic_name) const
++rclcpp::QoS Recorder::subscription_qos_for_topic(
++  const std::string & topic_name,
++  const std::vector<rclcpp::TopicEndpointInfo> & endpoints) const
+ {
+   if (topic_qos_profile_overrides_.count(topic_name)) {
+     ROSBAG2_TRANSPORT_LOG_INFO_STREAM("Overriding subscription profile for " << topic_name);
+     return topic_qos_profile_overrides_.at(topic_name);
+   }
+   return Rosbag2QoS::adapt_request_to_offers(
+-    topic_name, node_->get_publishers_info_by_topic(topic_name));
++    topic_name, endpoints);
+ }
+ 
+ void Recorder::warn_if_new_qos_for_subscribed_topic(const std::string & topic_name)
+diff --git a/rosbag2_transport/src/rosbag2_transport/recorder.hpp b/rosbag2_transport/src/rosbag2_transport/recorder.hpp
+index 6b1976ad..79b17be6 100644
+--- a/rosbag2_transport/src/rosbag2_transport/recorder.hpp
++++ b/rosbag2_transport/src/rosbag2_transport/recorder.hpp
+@@ -24,6 +24,7 @@
+ #include <vector>
+ 
+ #include "rclcpp/qos.hpp"
++#include "rclcpp/node_interfaces/node_graph_interface.hpp"
+ 
+ #include "rosbag2_cpp/writer.hpp"
+ 
+@@ -78,7 +79,9 @@ private:
+   void subscribe_topics(
+     const std::unordered_map<std::string, std::string> & topics_and_types);
+ 
+-  void subscribe_topic(const rosbag2_storage::TopicMetadata & topic);
++  void subscribe_topic(
++    const rosbag2_storage::TopicMetadata & topic,
++    const rclcpp::QoS & subscription_qos);
+ 
+   std::shared_ptr<GenericSubscription> create_subscription(
+     const std::string & topic_name, const std::string & topic_type, const rclcpp::QoS & qos);
+@@ -94,10 +97,13 @@ private:
+    *   \param topic_name The full name of the topic, with namespace (ex. /arm/joint_status).
+    *   \return The QoS profile to be used for subscribing.
+    */
+-  rclcpp::QoS subscription_qos_for_topic(const std::string & topic_name) const;
++  rclcpp::QoS subscription_qos_for_topic(
++    const std::string & topic_name,
++    const std::vector<rclcpp::TopicEndpointInfo> & endpoints) const;
+ 
+   // Serialize all currently offered QoS profiles for a topic into a YAML list.
+-  std::string serialized_offered_qos_profiles_for_topic(const std::string & topic_name);
++  std::string serialized_offered_qos_profiles_for_topic(
++    const std::vector<rclcpp::TopicEndpointInfo> & endpoints);
+ 
+   void warn_if_new_qos_for_subscribed_topic(const std::string & topic_name);
+ 
+diff --git a/rosbag2_transport/test/rosbag2_transport/test_record.cpp b/rosbag2_transport/test/rosbag2_transport/test_record.cpp
+index 81bbba4d..45797b8e 100644
+--- a/rosbag2_transport/test/rosbag2_transport/test_record.cpp
++++ b/rosbag2_transport/test/rosbag2_transport/test_record.cpp
+@@ -16,6 +16,7 @@
+ 
+ #include <memory>
+ #include <string>
++#include <thread>
+ #include <unordered_map>
+ #include <vector>
+ 
+@@ -105,6 +106,38 @@ TEST_F(RecordIntegrationTestFixture, qos_is_stored_in_metadata)
+   ));
+ }
+ 
++TEST_F(RecordIntegrationTestFixture, reader_only_topic_waits_for_publisher_qos)
++{
++  const std::string topic = "/reader_first";
++  auto reader_node = std::make_shared<rclcpp::Node>("reader_first_probe");
++  auto reader = reader_node->create_subscription<test_msgs::msg::Strings>(
++    topic, 10, [](test_msgs::msg::Strings::SharedPtr) {});
++  ASSERT_NE(reader, nullptr);
++  std::this_thread::sleep_for(500ms);
++
++  start_recording({false, false, {topic}, "rmw_format", 100ms});
++  auto & writer = static_cast<MockSequentialWriter &>(writer_->get_implementation_handle());
++  std::this_thread::sleep_for(500ms);
++  EXPECT_TRUE(writer.get_topics().empty());
++
++  auto publisher = reader_node->create_publisher<test_msgs::msg::Strings>(
++    topic, rclcpp::QoS(10).reliable().durability_volatile());
++  auto timer = reader_node->create_wall_timer(50ms, [publisher]() {
++      test_msgs::msg::Strings message;
++      message.string_value = "publisher discovered";
++      publisher->publish(message);
++    });
++  ASSERT_NE(timer, nullptr);
++  ASSERT_TRUE(rosbag2_test_common::spin_and_wait_for(
++      5s, reader_node, [&writer]() {return !writer.get_messages().empty();}));
++  stop_recording();
++
++  const auto metadata = writer.get_topics().at(topic);
++  EXPECT_FALSE(metadata.offered_qos_profiles.empty());
++  EXPECT_THAT(metadata.offered_qos_profiles, ::testing::HasSubstr("reliability: 1\n"));
++  EXPECT_THAT(metadata.offered_qos_profiles, ::testing::HasSubstr("durability: 2\n"));
++}
++
+ TEST_F(RecordIntegrationTestFixture, records_sensor_data)
+ {
+   std::string topic = "/string_topic";
