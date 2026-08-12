@@ -2345,7 +2345,7 @@ def test_runtime_d435_explicitly_sets_image_and_camera_info_qos_contracts():
         assert re.search(r"wait_for_topic_owner .*?" + label + r".*?reliable volatile", owner_gates, re.S)
 
 
-def test_only_fast_and_d435_rate_gates_use_bounded_topic_readiness():
+def test_rate_gates_use_bounded_topic_readiness():
     text = CAPTURE.read_text(encoding="utf-8")
     d435_rates = text[
         text.index("if ! run_rate_probe /camera/color/image_raw"):
@@ -2355,10 +2355,15 @@ def test_only_fast_and_d435_rate_gates_use_bounded_topic_readiness():
         text.index("if ! run_rate_probe /Odometry"):
         text.index("if ! run_tf_edge_probe /tf fast")
     ]
+    manual_rates = text[
+        text.index("MANUAL_BAG_TOPIC=(/unitree/odom)"):
+        text.index('start_ros_process "bag"')
+    ]
 
     assert d435_rates.count("--topic-ready-timeout 10") == 3
     assert fast_rates.count("--topic-ready-timeout 10") == 3
-    assert CAPTURE.read_text(encoding="utf-8").count("--topic-ready-timeout 10") == 6
+    assert manual_rates.count("--topic-ready-timeout 10") == 1
+    assert text.count("--topic-ready-timeout 10") == 7
 
 
 def test_recorder_topics_qos_flush_integrity_and_cleanup_order():

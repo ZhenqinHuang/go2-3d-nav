@@ -358,6 +358,8 @@ _HELPER_NODE_PREFIX = {
     "control_manual": "/stationary_topic_probe_",
     "control_api": "/stationary_topic_probe_",
     "stationary_monitor": "/stationary_topic_probe_",
+    "unitree_bridge": "/unitree_pose_bridge_node",
+    "manual_observer": "/unitree_pose_manual_observer",
     "tf_dynamic_watchdog": "/stationary_owner_monitor_",
     "tf_static_watchdog": "/stationary_owner_monitor_",
 }

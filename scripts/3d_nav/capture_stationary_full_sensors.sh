@@ -26,7 +26,10 @@ Usage: capture_stationary_full_sensors.sh \
   --livox-imu-min-rate HZ --fast-min-rate HZ --d435-min-rate HZ \
   --d435-tf-parent FRAME --d435-tf-child FRAME \
   --output-root DIR --duration SECONDS --validator FILE --contract FILE \
-  [--control-observe-seconds SECONDS] [--preflight-init-only]
+  [--control-observe-seconds SECONDS] [--preflight-init-only] \
+  [--manual-handeye --unitree-cyclonedds-setup FILE \
+    --unitree-interface IFACE --unitree-peer IPV4 \
+    --unitree-bridge FILE --unitree-observer FILE --bridge-setup FILE]
 EOF
 }
 
@@ -103,6 +106,7 @@ controlled_source_preflight()
     'source "${FAST_SETUP}"' \
     'source "${REALSENSE_SETUP}"' \
     'source "${UNITREE_SETUP}"' \
+    'test -z "${BRIDGE_SETUP:-}" || source "${BRIDGE_SETUP}"' \
     'set -u' \
     'env | LC_ALL=C sort')"
   /usr/bin/env -i HOME="${PRIVATE_HOME}" USER="$(id -un)" LOGNAME="$(id -un)" \
@@ -110,7 +114,7 @@ controlled_source_preflight()
     CAPTURE_ASSIGNED=1 SOURCE_TRACE="${trace}" \
     FOXY_SETUP="${FOXY_SETUP}" LIVOX_SETUP="${LIVOX_SETUP}" \
     FAST_SETUP="${FAST_SETUP}" REALSENSE_SETUP="${REALSENSE_SETUP}" \
-    UNITREE_SETUP="${UNITREE_SETUP}" \
+    UNITREE_SETUP="${UNITREE_SETUP}" BRIDGE_SETUP="${BRIDGE_SETUP:-}" \
     /bin/bash --noprofile --norc -c "${source_script}" > "${output}"
 }
 
@@ -264,6 +268,8 @@ cleanup_processes()
     fi
   fi
   stop_process "stationary_monitor" || failed=true
+  stop_process "manual_observer" || failed=true
+  stop_process "unitree_bridge" || failed=true
   stop_process "tf_static_watchdog" || failed=true
   stop_process "tf_dynamic_watchdog" || failed=true
   stop_process "d435" || failed=true
@@ -428,8 +434,9 @@ environment_script()
     livox) printf '%s\n' 'set -eo pipefail; set +u; source "${FOXY_SETUP}"; source "${LIVOX_SETUP}"; set -u; exec "$@"';;
     fast) printf '%s\n' 'set -eo pipefail; set +u; source "${FOXY_SETUP}"; source "${LIVOX_SETUP}"; source "${FAST_SETUP}"; set -u; exec "$@"';;
     realsense) printf '%s\n' 'set -eo pipefail; set +u; source "${FOXY_SETUP}"; source "${REALSENSE_SETUP}"; set -u; export LD_LIBRARY_PATH="${LIBREALSENSE_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"; exec "$@"';;
-    bag) printf '%s\n' 'set -eo pipefail; set +u; source "${FOXY_SETUP}"; source "${LIVOX_SETUP}"; source "${FAST_SETUP}"; source "${REALSENSE_SETUP}"; source "${UNITREE_SETUP}"; source "${ROSBAG_SETUP}"; set -u; export LD_LIBRARY_PATH="${LIBREALSENSE_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"; exec "$@"';;
-    all) printf '%s\n' 'set -eo pipefail; set +u; source "${FOXY_SETUP}"; source "${LIVOX_SETUP}"; source "${FAST_SETUP}"; source "${REALSENSE_SETUP}"; source "${UNITREE_SETUP}"; set -u; export LD_LIBRARY_PATH="${LIBREALSENSE_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"; exec "$@"';;
+    bag) printf '%s\n' 'set -eo pipefail; set +u; source "${FOXY_SETUP}"; source "${LIVOX_SETUP}"; source "${FAST_SETUP}"; source "${REALSENSE_SETUP}"; source "${UNITREE_SETUP}"; test -z "${BRIDGE_SETUP:-}" || source "${BRIDGE_SETUP}"; source "${ROSBAG_SETUP}"; set -u; export LD_LIBRARY_PATH="${LIBREALSENSE_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"; exec "$@"';;
+    all) printf '%s\n' 'set -eo pipefail; set +u; source "${FOXY_SETUP}"; source "${LIVOX_SETUP}"; source "${FAST_SETUP}"; source "${REALSENSE_SETUP}"; source "${UNITREE_SETUP}"; test -z "${BRIDGE_SETUP:-}" || source "${BRIDGE_SETUP}"; set -u; export LD_LIBRARY_PATH="${LIBREALSENSE_LIB_DIR}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"; exec "$@"';;
+    unitree) printf '%s\n' 'set -eo pipefail; set +u; source "${FOXY_SETUP}"; source "${UNITREE_CYCLONEDDS_SETUP}"; source "${BRIDGE_SETUP}"; set -u; export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp UNITREE_INTERFACE UNITREE_PEER CYCLONEDDS_URI="${UNITREE_CYCLONEDDS_URI}"; exec "$@"';;
     *) return 1;;
   esac
 }
@@ -443,7 +450,10 @@ controlled_environment()
     ROS_HOME="${PRIVATE_HOME}/.ros" ROS_LOG_DIR="${RUN_TMP}/logs/ros" \
     FOXY_SETUP="${FOXY_SETUP}" LIVOX_SETUP="${LIVOX_SETUP}" \
     FAST_SETUP="${FAST_SETUP}" REALSENSE_SETUP="${REALSENSE_SETUP}" \
-    UNITREE_SETUP="${UNITREE_SETUP}" ROSBAG_SETUP="${ROSBAG_SETUP}" \
+    UNITREE_SETUP="${UNITREE_SETUP}" BRIDGE_SETUP="${BRIDGE_SETUP:-}" ROSBAG_SETUP="${ROSBAG_SETUP}" \
+    UNITREE_CYCLONEDDS_SETUP="${UNITREE_CYCLONEDDS_SETUP:-}" \
+    UNITREE_INTERFACE="${UNITREE_INTERFACE:-}" UNITREE_PEER="${UNITREE_PEER:-}" \
+    UNITREE_CYCLONEDDS_URI="${UNITREE_CYCLONEDDS_URI:-}" \
     LIBREALSENSE_LIB_DIR="${LIBREALSENSE_LIB_DIR}" \
     "$@"
 }
@@ -466,7 +476,10 @@ start_ros_process()
     ROS2CLI_DISABLE_DAEMON=1 ROS_HOME="${PRIVATE_HOME}/.ros" \
     ROS_LOG_DIR="${RUN_TMP}/logs/ros" FOXY_SETUP="${FOXY_SETUP}" \
     LIVOX_SETUP="${LIVOX_SETUP}" FAST_SETUP="${FAST_SETUP}" \
-    REALSENSE_SETUP="${REALSENSE_SETUP}" UNITREE_SETUP="${UNITREE_SETUP}" \
+    REALSENSE_SETUP="${REALSENSE_SETUP}" UNITREE_SETUP="${UNITREE_SETUP}" BRIDGE_SETUP="${BRIDGE_SETUP:-}" \
+    UNITREE_CYCLONEDDS_SETUP="${UNITREE_CYCLONEDDS_SETUP:-}" \
+    UNITREE_INTERFACE="${UNITREE_INTERFACE:-}" UNITREE_PEER="${UNITREE_PEER:-}" \
+    UNITREE_CYCLONEDDS_URI="${UNITREE_CYCLONEDDS_URI:-}" \
     ROSBAG_SETUP="${ROSBAG_SETUP}" LIBREALSENSE_LIB_DIR="${LIBREALSENSE_LIB_DIR}" \
     /bin/bash --noprofile --norc -c "${script}" _ "$@"
 }
@@ -618,19 +631,31 @@ snapshot_node_graph()
 
 wait_for_node_graph_convergence()
 {
-  local attempt rc comparison
+  local attempt rc comparison processes=()
   comparison="${RUN_TMP}/evidence/node-graph-comparison.json"
+  if test "${MANUAL_HANDEYE}" = true; then
+    processes=(
+      --process "unitree_bridge=${RUN_TMP}/evidence/process-unitree_bridge.txt"
+      --process "manual_observer=${RUN_TMP}/evidence/process-manual_observer.txt"
+    )
+  else
+    processes=(
+      --process "control_cmd=${RUN_TMP}/evidence/process-control_cmd.txt"
+      --process "control_manual=${RUN_TMP}/evidence/process-control_manual.txt"
+      --process "control_api=${RUN_TMP}/evidence/process-control_api.txt"
+      --process "stationary_monitor=${RUN_TMP}/evidence/process-stationary_monitor.txt"
+    )
+  fi
+  processes+=(
+    --process "tf_dynamic_watchdog=${RUN_TMP}/evidence/process-tf_dynamic_watchdog.txt"
+    --process "tf_static_watchdog=${RUN_TMP}/evidence/process-tf_static_watchdog.txt"
+  )
   for attempt in $(seq 1 30); do
     snapshot_node_graph after || return 1
     if /usr/bin/python3 "${NODE_GATE}" node-graph-convergence \
       --before "${RUN_TMP}/evidence/node-graph-before.json" \
       --after "${RUN_TMP}/evidence/node-graph-after.json" \
-      --process "control_cmd=${RUN_TMP}/evidence/process-control_cmd.txt" \
-      --process "control_manual=${RUN_TMP}/evidence/process-control_manual.txt" \
-      --process "control_api=${RUN_TMP}/evidence/process-control_api.txt" \
-      --process "stationary_monitor=${RUN_TMP}/evidence/process-stationary_monitor.txt" \
-      --process "tf_dynamic_watchdog=${RUN_TMP}/evidence/process-tf_dynamic_watchdog.txt" \
-      --process "tf_static_watchdog=${RUN_TMP}/evidence/process-tf_static_watchdog.txt" \
+      "${processes[@]}" \
       > "${comparison}"; then
       return 0
     else
@@ -647,6 +672,11 @@ wait_for_node_graph_convergence()
 run_silence_probe()
 {
   local topic="$1" label="$2" message_type="$3"
+  if test "${MANUAL_HANDEYE}" = true; then
+    printf '{"manual_remote_control":true,"topic":"%s"}\n' "${topic}" \
+      > "${RUN_TMP}/evidence/control-silence-${label}.json"
+    return 0
+  fi
   run_ros_cli /usr/bin/python3 -u "${RATE_PROBE}" --topic "${topic}" \
     --type "${message_type}" --duration "${CONTROL_OBSERVE_SECONDS}" \
     --max-count 0 > "${RUN_TMP}/evidence/control-silence-${label}.json"
@@ -656,6 +686,11 @@ start_control_watchdog()
 {
   local name="$1" topic="$2" message_type="$3" watchdog_duration ready
   watchdog_duration=$((CAPTURE_DURATION + 300))
+  if test "${MANUAL_HANDEYE}" = true; then
+    watchdog_duration=$((CAPTURE_DURATION + 900))
+    start_process "${name}" /usr/bin/sleep "${watchdog_duration}"
+    return
+  fi
   ready="${RUN_TMP}/evidence/control-watchdog-ready-${name}.json"
   start_ros_process "${name}" all /usr/bin/python3 -u "${RATE_PROBE}" \
     --topic "${topic}" --type "${message_type}" --duration "${watchdog_duration}" \
@@ -1037,6 +1072,9 @@ FOXY_SETUP= LIVOX_SETUP= FAST_SETUP= ROSBAG_SETUP= FAST_BINARY= FAST_PARAMS=
 ROSBAG_RUNTIME_MODULE= ROSBAG_RUNTIME_PREFIX=
 ROSBAG_RUNTIME_MANIFEST= ROSBAG_RUNTIME_MANIFEST_SHA256=
 REALSENSE_SETUP= LIBREALSENSE_LIB_DIR= RS_ENUMERATE= REALSENSE_SOURCE_ROOT= UNITREE_SETUP=
+UNITREE_CYCLONEDDS_SETUP=
+BRIDGE_SETUP= UNITREE_BRIDGE= UNITREE_OBSERVER= MANUAL_HANDEYE=false
+UNITREE_INTERFACE= UNITREE_PEER= UNITREE_CYCLONEDDS_URI=
 REALSENSE_SOURCE_HEAD= REALSENSE_SOURCE_TAG= REALSENSE_PACKAGE_VERSION= REALSENSE_BUILD_BANNER=
 REALSENSE_ALIGN_ENABLED= REALSENSE_RUNTIME_STARTED=false
 D435_SDK_SERIAL= D435_VID= D435_PID= D435_ASIC_SERIAL= D435_FIRMWARE=
@@ -1069,6 +1107,13 @@ while test "$#" -gt 0; do
     --rs-enumerate-devices) RS_ENUMERATE="${2:-}"; shift 2;;
     --realsense-source-root) REALSENSE_SOURCE_ROOT="${2:-}"; shift 2;;
     --unitree-setup) UNITREE_SETUP="${2:-}"; shift 2;;
+    --unitree-cyclonedds-setup) UNITREE_CYCLONEDDS_SETUP="${2:-}"; shift 2;;
+    --unitree-interface) UNITREE_INTERFACE="${2:-}"; shift 2;;
+    --unitree-peer) UNITREE_PEER="${2:-}"; shift 2;;
+    --bridge-setup) BRIDGE_SETUP="${2:-}"; shift 2;;
+    --unitree-bridge) UNITREE_BRIDGE="${2:-}"; shift 2;;
+    --unitree-observer) UNITREE_OBSERVER="${2:-}"; shift 2;;
+    --manual-handeye) MANUAL_HANDEYE=true; shift;;
     --d435-sdk-serial) D435_SDK_SERIAL="${2:-}"; shift 2;;
     --d435-vid) D435_VID="${2:-}"; shift 2;;
     --d435-pid) D435_PID="${2:-}"; shift 2;;
@@ -1153,6 +1198,29 @@ canonical_directory "${LIBREALSENSE_LIB_DIR}" LIBREALSENSE_LIB_DIR
 canonical_file "${RS_ENUMERATE}" RS_ENUMERATE
 canonical_directory "${REALSENSE_SOURCE_ROOT}" REALSENSE_SOURCE_ROOT
 canonical_file "${UNITREE_SETUP}" UNITREE_SETUP
+if test "${MANUAL_HANDEYE}" = true; then
+  for variable in UNITREE_CYCLONEDDS_SETUP UNITREE_INTERFACE UNITREE_PEER \
+    BRIDGE_SETUP UNITREE_BRIDGE UNITREE_OBSERVER; do
+    test -n "${!variable}" || die "Manual hand-eye argument is empty: ${variable}"
+  done
+  case "${UNITREE_INTERFACE}" in
+    *[!A-Za-z0-9_.-]*) die "Invalid Unitree interface";;
+  esac
+  /usr/bin/python3 - "${UNITREE_PEER}" <<'PY' \
+    || die "Unitree peer must be a canonical IPv4 address"
+import ipaddress
+import sys
+
+address = ipaddress.ip_address(sys.argv[1])
+if address.version != 4 or str(address) != sys.argv[1]:
+    raise SystemExit(1)
+PY
+  UNITREE_CYCLONEDDS_URI="<CycloneDDS><Domain id=\"any\"><General><Interfaces><NetworkInterface name=\"${UNITREE_INTERFACE}\" priority=\"default\" multicast=\"default\"/></Interfaces><AllowMulticast>spdp</AllowMulticast></General><Discovery><Peers><Peer Address=\"${UNITREE_PEER}\"/></Peers></Discovery></Domain></CycloneDDS>"
+  canonical_file "${UNITREE_CYCLONEDDS_SETUP}" UNITREE_CYCLONEDDS_SETUP
+  canonical_file "${BRIDGE_SETUP}" BRIDGE_SETUP
+  canonical_file "${UNITREE_BRIDGE}" UNITREE_BRIDGE
+  canonical_file "${UNITREE_OBSERVER}" UNITREE_OBSERVER
+fi
 canonical_file "${VALIDATOR}" VALIDATOR
 canonical_file "${CONTRACT}" CONTRACT
 canonical_file "${NODE_GATE}" NODE_GATE
@@ -1185,6 +1253,15 @@ record_phase start 0 started
   "${UNITREE_SETUP}" "${VALIDATOR}" "${CONTRACT}" \
   | LC_ALL=C sort -k2 > "${RUN_TMP}/evidence/input-sha256.tsv" \
   || fail_runtime input-hash-evidence-failed
+if test "${MANUAL_HANDEYE}" = true; then
+  /usr/bin/sha256sum -- "${UNITREE_CYCLONEDDS_SETUP}" "${BRIDGE_SETUP}" \
+    "${UNITREE_BRIDGE}" "${UNITREE_OBSERVER}" \
+    >> "${RUN_TMP}/evidence/input-sha256.tsv" \
+    || fail_runtime manual-input-hash-evidence-failed
+  LC_ALL=C sort -k2 -o "${RUN_TMP}/evidence/input-sha256.tsv" \
+    "${RUN_TMP}/evidence/input-sha256.tsv" \
+    || fail_runtime manual-input-hash-sort-failed
+fi
 capture_realsense_source_provenance \
   || fail_runtime realsense-source-provenance-failed
 controlled_source_preflight "${RUN_TMP}/evidence/source-environment.txt" \
@@ -1228,6 +1305,23 @@ for CONTROL_WATCHDOG in control_cmd control_manual control_api; do
 done
 start_safety_supervisor "safety_supervisor" \
   || fail_runtime safety-supervisor-start-failed
+if test "${MANUAL_HANDEYE}" = true; then
+  printf '%s\n' manual-remote-only-no-programmatic-control \
+    > "${RUN_TMP}/evidence/manual-control-contract.txt"
+  start_ros_process "unitree_bridge" unitree /usr/bin/python3 "${UNITREE_BRIDGE}" --ros-args \
+    -p input_topic:=/utlidar/robot_pose -p output_topic:=/unitree/odom \
+    -p expected_input_frame:=odom -p output_frame:=unitree_odom \
+    -p child_frame:=unitree_base_link -p publish_tf:=false \
+    || fail_runtime unitree-bridge-start-failed
+  wait_for_topic_owner /unitree/odom unitree-odom /unitree_pose_bridge_node \
+    nav_msgs/msg/Odometry reliable volatile unitree_bridge \
+    || fail_runtime unitree-odom-owner-gate-failed
+  start_ros_process "manual_observer" all /usr/bin/python3 -u "${UNITREE_OBSERVER}" \
+    --duration "$((CAPTURE_DURATION + 900))" \
+    --output "${RUN_TMP}/evidence/manual-motion-observation.json" \
+    || fail_runtime manual-observer-start-failed
+  assert_process_alive manual_observer || fail_runtime manual-observer-exited
+fi
 if ! /usr/bin/lsusb -d "${D435_VID}:${D435_PID}" \
   > "${RUN_TMP}/evidence/d435-lsusb.txt"; then
   fail_runtime d435-usb-enumeration-failed
@@ -1371,7 +1465,11 @@ if ! wait_for_topic_owner /Odometry fast-odometry /laser_mapping \
   tf2_msgs/msg/TFMessage reliable volatile fast; then
   fail_runtime fast-topic-owner-gate-failed
 fi
-if ! run_rate_probe /Odometry fast-odometry nav_msgs/msg/Odometry camera_init \
+if test "${MANUAL_HANDEYE}" = true; then
+  run_rate_probe /Odometry fast-odometry nav_msgs/msg/Odometry camera_init \
+    "${FAST_MIN_RATE}" --reliability "${FAST_RELIABILITY}" --topic-ready-timeout "${TOPIC_READY_TIMEOUT:-10}" \
+    || fail_runtime fast-rate-gate-failed
+elif ! run_rate_probe /Odometry fast-odometry nav_msgs/msg/Odometry camera_init \
   "${FAST_MIN_RATE}" --reliability "${FAST_RELIABILITY}" --topic-ready-timeout 10 \
   --max-linear-speed "${MAX_LINEAR_SPEED}" \
   --max-angular-speed "${MAX_ANGULAR_SPEED}" \
@@ -1556,7 +1654,15 @@ cat > "${RUN_TMP}/evidence/bag-qos-overrides.yaml" <<'YAML'
 YAML
 BAG_PATH="${RUN_TMP}/bag/stationary-full-sensors"
 STATIONARY_MONITOR_DURATION=$((CAPTURE_DURATION + 3))
-if ! start_ros_process "stationary_monitor" all /usr/bin/python3 -u "${RATE_PROBE}" \
+MANUAL_BAG_TOPIC=()
+MANUAL_REQUIRED_PROCESSES=()
+if test "${MANUAL_HANDEYE}" = true; then
+  MANUAL_BAG_TOPIC=(/unitree/odom)
+  MANUAL_REQUIRED_PROCESSES=(unitree_bridge manual_observer)
+  run_rate_probe /unitree/odom unitree-odom nav_msgs/msg/Odometry unitree_odom 5 --reliability reliable --topic-ready-timeout 10 \
+    || fail_runtime unitree-odom-rate-gate-failed
+fi
+if test "${MANUAL_HANDEYE}" = false && ! start_ros_process "stationary_monitor" all /usr/bin/python3 -u "${RATE_PROBE}" \
   --topic /Odometry --type nav_msgs/msg/Odometry \
   --duration "${STATIONARY_MONITOR_DURATION}" --min-count 2 \
   --min-rate "${FAST_MIN_RATE}" --expected-frame camera_init \
@@ -1571,7 +1677,7 @@ if ! start_ros_process "bag" bag ros2 bag record --storage sqlite3 \
   /livox/lidar /livox/imu /Odometry /cloud_registered /cloud_registered_body \
   /tf /tf_static /camera/color/image_raw /camera/color/camera_info \
   /camera/depth/image_rect_raw /camera/depth/camera_info \
-  /camera/aligned_depth_to_color/image_raw; then
+  /camera/aligned_depth_to_color/image_raw "${MANUAL_BAG_TOPIC[@]}"; then
   fail_runtime bag-recorder-start-failed
 fi
 BAG_STARTED=true
@@ -1579,14 +1685,44 @@ if ! wait_for_rosbag_subscriptions "bag" \
   /livox/lidar /livox/imu /Odometry /cloud_registered /cloud_registered_body \
   /tf /tf_static /camera/color/image_raw /camera/color/camera_info \
   /camera/depth/image_rect_raw /camera/depth/camera_info \
-  /camera/aligned_depth_to_color/image_raw; then
+  /camera/aligned_depth_to_color/image_raw "${MANUAL_BAG_TOPIC[@]}"; then
   fail_runtime bag-subscription-timeout
 fi
 BAG_RATE_WINDOW_START_NS="$(/usr/bin/date +%s%N)"
+if test "${MANUAL_HANDEYE}" = true; then
+  MANUAL_OPERATOR_START_FILE="${RUN_TMP}/evidence/manual-handeye-start"
+  /usr/bin/python3 - "${RUN_TMP}/evidence/manual-handeye-ready.json" \
+    "${MANUAL_OPERATOR_START_FILE}" <<'PY' || fail_runtime manual-handeye-ready-evidence-failed
+import json, os, sys
+with open(sys.argv[1], "x", encoding="utf-8") as output:
+    json.dump({"ready": True, "operator_start_file": sys.argv[2],
+               "operator_timeout_seconds": 600}, output,
+              sort_keys=True, separators=(",", ":"))
+    output.write("\n")
+    output.flush()
+    os.fsync(output.fileno())
+os.chmod(sys.argv[1], 0o600)
+PY
+  for MANUAL_WAIT_SECOND in $(seq 1 600); do
+    if test -f "${MANUAL_OPERATOR_START_FILE}" && test ! -L "${MANUAL_OPERATOR_START_FILE}" \
+      && grep -Fxq start "${MANUAL_OPERATOR_START_FILE}"; then
+      break
+    fi
+    for REQUIRED_PROCESS in bag livox fast d435 tf_dynamic_watchdog tf_static_watchdog \
+      unitree_bridge manual_observer; do
+      assert_process_alive "${REQUIRED_PROCESS}" \
+        || fail_runtime "process-exited-while-awaiting-operator:${REQUIRED_PROCESS}"
+    done
+    test "${MANUAL_WAIT_SECOND}" -lt 600 || fail_runtime manual-operator-start-timeout
+    sleep 1
+  done
+  BAG_RATE_WINDOW_START_NS="$(/usr/bin/date +%s%N)"
+fi
 for CAPTURE_SECOND in $(seq 1 "${CAPTURE_DURATION}"); do
   sleep 1
   for REQUIRED_PROCESS in bag livox fast d435 tf_dynamic_watchdog tf_static_watchdog \
-    safety_supervisor control_cmd control_manual control_api; do
+    safety_supervisor control_cmd control_manual control_api \
+    "${MANUAL_REQUIRED_PROCESSES[@]}"; do
     assert_process_alive "${REQUIRED_PROCESS}" \
       || fail_runtime "process-exited-during-capture:${REQUIRED_PROCESS}"
   done
@@ -1605,11 +1741,13 @@ if ! /usr/bin/python3 "${NODE_GATE}" bag-integrity --bag "${BAG_PATH}" \
   fail_runtime bag-integrity-failed
 fi
 BAG_INTEGRITY_DONE=true
-if ! collect_process_result "stationary_monitor"; then
-  fail_runtime stationary-monitor-rejected-capture
+if test "${MANUAL_HANDEYE}" = false; then
+  if ! collect_process_result "stationary_monitor"; then
+    fail_runtime stationary-monitor-rejected-capture
+  fi
+  cp -- "${RUN_TMP}/logs/stationary_monitor.stdout-stderr.txt" \
+    "${RUN_TMP}/evidence/stationary-monitor.json"
 fi
-cp -- "${RUN_TMP}/logs/stationary_monitor.stdout-stderr.txt" \
-  "${RUN_TMP}/evidence/stationary-monitor.json"
 pass_phase
 
 begin_phase shutdown-and-publisher-audit

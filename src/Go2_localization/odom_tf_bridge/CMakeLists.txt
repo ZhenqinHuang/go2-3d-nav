@@ -9,6 +9,8 @@ ament_python_install_package(${PROJECT_NAME})
 
 install(PROGRAMS
   odom_tf_bridge/odom_tf_bridge_node.py
+  odom_tf_bridge/unitree_pose_bridge_node.py
+  odom_tf_bridge/unitree_pose_motion_observer.py
   DESTINATION lib/${PROJECT_NAME}
 )
 
