@@ -126,6 +126,7 @@ PATCH_FILES=(
   "${BUILD_SOURCE_ROOT}/compat/foxy/scan_planner/0001-foxy-api.patch"
   "${BUILD_SOURCE_ROOT}/compat/foxy/scan_planner/0002-foxy-plan-env-callbacks.patch"
   "${BUILD_SOURCE_ROOT}/compat/foxy/scan_planner/0003-export-pcl-dependency.patch"
+  "${BUILD_SOURCE_ROOT}/compat/foxy/scan_planner/0004-production-freeze-gate.patch"
 )
 
 set +u

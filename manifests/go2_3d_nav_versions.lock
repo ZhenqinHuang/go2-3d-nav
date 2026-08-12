@@ -31,6 +31,8 @@ patches:
       sha256: bd55c86c20278301e33024ba600ba2d3b8ed1482d73d313b0c8796f0ef9c7b1f
     - path: compat/foxy/scan_planner/0003-export-pcl-dependency.patch
       sha256: 0ca64d5d71551d231e767d35d49d2d17d904174ee4825e17d0756aac2aa24824
+    - path: compat/foxy/scan_planner/0004-production-freeze-gate.patch
+      sha256: 0fec63af9a9dd1a0dd081aaba61c6a6b695ba600647d3066689e563c7374b16b
   fast_lio:
     - path: compat/foxy/fast_lio/0001-foxy-trigger-request.patch
       sha256: a602adeb8600ad9567adcae02b71123fe1b316d8f9ecf4062d11a98578d71281

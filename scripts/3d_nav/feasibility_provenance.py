@@ -36,12 +36,15 @@ CRITICAL_FILES = (
     "compat/foxy/scan_planner/0001-foxy-api.patch",
     "compat/foxy/scan_planner/0002-foxy-plan-env-callbacks.patch",
     "compat/foxy/scan_planner/0003-export-pcl-dependency.patch",
+    "compat/foxy/scan_planner/0004-production-freeze-gate.patch",
     "scripts/3d_nav/build_fastlio_capture_staging.sh",
     "compat/foxy/fast_lio/0001-foxy-trigger-request.patch",
     "compat/foxy/fast_lio/0002-capture-no-write.patch",
     "compat/foxy/livox_ros_driver2/0001-mid360s-network.patch",
     "scripts/3d_nav/build_rosbag2_capture_staging.sh",
     "compat/foxy/rosbag2/0001-wait-for-publisher-qos.patch",
+    "src/Go2_navigation/go2_3d_nav_bringup/launch/scan_navigation.launch.py",
+    "src/Go2_navigation/go2_3d_nav_bringup/config/scan_navigation.yaml",
 )
 ARTIFACT_KEYS = {
     "runner_sha256": CRITICAL_FILES[0],

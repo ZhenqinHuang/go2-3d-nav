@@ -28,6 +28,7 @@ def test_pinned_pct_scan_sources_and_foxy_patches_are_present():
         "0001-foxy-api.patch",
         "0002-foxy-plan-env-callbacks.patch",
         "0003-export-pcl-dependency.patch",
+        "0004-production-freeze-gate.patch",
     ]
     for patch in patches:
         digest = hashlib.sha256(patch.read_bytes()).hexdigest()
