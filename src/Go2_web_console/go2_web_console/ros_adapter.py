@@ -8,59 +8,38 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+import math
+import re
 import threading
 import time
 
-
-def _resolve_multi_navigation_action(nav2_actions):
-    """Return the newest multi-pose action supported by this Nav2 release."""
-    action = getattr(nav2_actions, "NavigateThroughPoses", None)
-    if action is not None:
-        return action, "/navigate_through_poses"
-    action = getattr(nav2_actions, "FollowWaypoints", None)
-    if action is not None:
-        return action, "/follow_waypoints"
-    raise ImportError("Nav2 does not provide a multi-pose navigation action")
-
-
 try:
     import rclpy
-    from action_msgs.msg import GoalInfo, GoalStatusArray
-    from action_msgs.srv import CancelGoal
     from geometry_msgs.msg import (
         PoseStamped,
         PoseWithCovarianceStamped,
         Twist,
     )
-    from nav2_msgs import action as nav2_actions
-    from nav_msgs.msg import Odometry
-    from rclpy.action import ActionClient
+    from nav_msgs.msg import Odometry, Path
     from rclpy.executors import MultiThreadedExecutor
     from rclpy.node import Node
-    from rclpy.qos import QoSProfile, ReliabilityPolicy
-    from std_msgs.msg import String
+    from rclpy.qos import (
+        DurabilityPolicy,
+        HistoryPolicy,
+        QoSProfile,
+        ReliabilityPolicy,
+    )
+    from scan_planner_msgs.msg import Bspline
+    from std_msgs.msg import Bool, String
     from std_srvs.srv import Trigger
     from unitree_go.msg import LowState, SportModeState
-
-    NavigateToPose = nav2_actions.NavigateToPose
-    MultiNavigationAction, MULTI_NAVIGATION_ACTION_NAME = (
-        _resolve_multi_navigation_action(nav2_actions)
-    )
 except ImportError:
     rclpy = None
 
-
-NAV_STATUS_NAMES = {
-    0: "UNKNOWN",
-    1: "ACCEPTED",
-    2: "EXECUTING",
-    3: "CANCELING",
-    4: "SUCCEEDED",
-    5: "CANCELED",
-    6: "ABORTED",
-}
-
 GATEWAY_STATUS_TIMEOUT_SEC = 1.0
+TF_STATUS_TIMEOUT_SEC = 1.0
+GOAL_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}\Z")
+BUNDLE_SHA_PATTERN = re.compile(r"[0-9a-fA-F]{64}\Z")
 
 
 def _with_gateway_freshness(
@@ -82,6 +61,29 @@ def _with_gateway_freshness(
     return result
 
 
+def _valid_path_binding(goal_id, points, bundle_sha) -> bool:
+    if (
+        not isinstance(goal_id, str)
+        or GOAL_ID_PATTERN.fullmatch(goal_id) is None
+        or not isinstance(bundle_sha, str)
+        or BUNDLE_SHA_PATTERN.fullmatch(bundle_sha) is None
+        or not isinstance(points, (list, tuple))
+        or len(points) < 2
+    ):
+        return False
+    return all(
+        isinstance(point, (list, tuple))
+        and len(point) == 3
+        and all(
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+            for value in point
+        )
+        for point in points
+    )
+
+
 class DemoRosAdapter:
     """Motion-free adapter for local UI checks and operator training."""
 
@@ -101,8 +103,13 @@ class DemoRosAdapter:
             "block_reason": None,
             "velocity": {"vx": 0.0, "vy": 0.0, "vyaw": 0.0},
             "odometry": {"x": 1.24, "y": -0.38, "yaw": 0.12},
-            "nav2_status": str(nav2_status).upper(),
+            "scan_frozen": True,
+            "scan_healthy": True,
+            "navigation_authorized": False,
         }
+        self._published_goal_id = None
+        self._published_bundle_sha = None
+        self.published_path = None
 
     def get_state(self) -> dict:
         with self._lock:
@@ -143,18 +150,47 @@ class DemoRosAdapter:
 
     def cancel_navigation(self) -> bool:
         with self._lock:
-            self._state["nav2_status"] = "IDLE"
+            self._state["scan_frozen"] = True
+            self._state["navigation_authorized"] = False
         return True
 
-    def navigate_to_pose(self, x: float, y: float, yaw: float) -> bool:
+    def publish_pct_path(self, goal_id: str, points, bundle_sha: str) -> bool:
+        if not _valid_path_binding(goal_id, points, bundle_sha):
+            return False
         with self._lock:
-            self._state["nav2_status"] = "ACCEPTED"
+            self._published_goal_id = goal_id
+            self._published_bundle_sha = bundle_sha.lower()
+            self.published_path = deepcopy(points)
         return True
 
-    def navigate_through_poses(self, poses: list[dict[str, float]]) -> bool:
+    def set_scan_frozen(self, frozen: bool) -> bool:
         with self._lock:
-            self._state["nav2_status"] = "ACCEPTED"
-        return bool(poses)
+            if not frozen and not self._state["navigation_authorized"]:
+                return False
+            self._state["scan_frozen"] = bool(frozen)
+            if frozen:
+                self._state["navigation_authorized"] = False
+        return True
+
+    def authorize_navigation(self, goal_id: str, bundle_sha: str) -> bool:
+        with self._lock:
+            accepted = (goal_id, bundle_sha.lower()) == (
+                self._published_goal_id,
+                self._published_bundle_sha,
+            )
+            self._state["navigation_authorized"] = accepted
+            return accepted
+
+    def heartbeat_navigation(self, goal_id: str, bundle_sha: str) -> bool:
+        with self._lock:
+            return self._state["navigation_authorized"] and (
+                goal_id,
+                bundle_sha.lower(),
+            ) == (self._published_goal_id, self._published_bundle_sha)
+
+    def revoke_navigation(self) -> None:
+        with self._lock:
+            self._state["navigation_authorized"] = False
 
     def set_initial_pose(self, x: float, y: float, yaw: float) -> bool:
         with self._lock:
@@ -168,6 +204,7 @@ class DemoRosAdapter:
         return True
 
     def close(self) -> None:
+        self.set_scan_frozen(True)
         self.manual_command(0.0, 0.0, 0.0)
 
 
@@ -196,16 +233,44 @@ class RclpyRosAdapter:
             "block_reason": "gateway_status_missing",
             "velocity": {"vx": 0.0, "vy": 0.0, "vyaw": 0.0},
             "odometry": {"x": 0.0, "y": 0.0, "yaw": 0.0},
-            "nav2_status": "IDLE",
+            "scan_frozen": True,
+            "scan_healthy": False,
+            "navigation_authorized": False,
         }
         self._node = Node("go2_console_ros_adapter")
         self._gateway_status_at = None
+        self._map_to_odom_at = None
+        self._bspline_at = None
+        self._published_goal_id = None
+        self._published_bundle_sha = None
+        self._navigation_authorized = False
+        self._scan_frozen = True
         best_effort = QoSProfile(
             depth=10, reliability=ReliabilityPolicy.BEST_EFFORT
+        )
+        reliable_one = QoSProfile(
+            depth=1,
+            history=HistoryPolicy.KEEP_LAST,
+            reliability=ReliabilityPolicy.RELIABLE,
+        )
+        freeze_qos = QoSProfile(
+            depth=1,
+            history=HistoryPolicy.KEEP_LAST,
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
         )
 
         self._manual_publisher = self._node.create_publisher(
             Twist, "/go2/manual_cmd_vel", 10
+        )
+        self._pct_path_publisher = self._node.create_publisher(
+            Path, "/go2_3d_nav/initial_path", reliable_one
+        )
+        self._freeze_publisher = self._node.create_publisher(
+            Bool, "/go2_3d_nav/execution_frozen", freeze_qos
+        )
+        self._navigation_authorization_publisher = self._node.create_publisher(
+            String, "/go2_3d_nav/navigation_authorization", reliable_one
         )
         self._emergency_stop_client = self._node.create_client(
             Trigger, "/go2_cmd_vel_gateway/emergency_stop"
@@ -218,15 +283,6 @@ class RclpyRosAdapter:
         )
         self._stand_down_client = self._node.create_client(
             Trigger, "/go2_cmd_vel_gateway/stand_down"
-        )
-        self._cancel_client = self._node.create_client(
-            CancelGoal, "/navigate_to_pose/_action/cancel_goal"
-        )
-        self._navigate_to_pose_client = ActionClient(
-            self._node, NavigateToPose, "/navigate_to_pose"
-        )
-        self._navigate_through_poses_client = ActionClient(
-            self._node, MultiNavigationAction, MULTI_NAVIGATION_ACTION_NAME
         )
         self._initial_pose_publisher = self._node.create_publisher(
             PoseWithCovarianceStamped, "/initialpose", 10
@@ -242,10 +298,22 @@ class RclpyRosAdapter:
                 Odometry, "/odom", self._odometry_callback, 10
             ),
             self._node.create_subscription(
-                GoalStatusArray,
-                "/navigate_to_pose/_action/status",
-                self._nav_status_callback,
+                Odometry,
+                "/map_to_odom",
+                self._map_to_odom_callback,
+                reliable_one,
+            ),
+            self._node.create_subscription(
+                Bspline,
+                "/go2_3d_nav/planning/bspline",
+                self._bspline_callback,
                 10,
+            ),
+            self._node.create_subscription(
+                Bool,
+                "/go2_3d_nav/execution_frozen",
+                self._freeze_callback,
+                freeze_qos,
             ),
             self._node.create_subscription(
                 LowState, "/lowstate", self._low_state_callback, best_effort
@@ -267,13 +335,26 @@ class RclpyRosAdapter:
         )
         self._spin_thread.start()
         self._closed = False
+        self.set_scan_frozen(True)
 
     def get_state(self) -> dict:
         with self._lock:
+            now = time.monotonic()
+            state = deepcopy(self._state)
+            state["tf_ready"] = bool(
+                self._map_to_odom_at is not None
+                and now - self._map_to_odom_at <= TF_STATUS_TIMEOUT_SEC
+            )
+            state["scan_healthy"] = bool(
+                self._bspline_at is not None
+                and now - self._bspline_at <= GATEWAY_STATUS_TIMEOUT_SEC
+            )
+            state["scan_frozen"] = self._scan_frozen
+            state["navigation_authorized"] = self._navigation_authorized
             return _with_gateway_freshness(
-                self._state,
+                state,
                 status_at=self._gateway_status_at,
-                now=time.monotonic(),
+                now=now,
             )
 
     def set_posture(self, posture: str) -> bool:
@@ -312,30 +393,120 @@ class RclpyRosAdapter:
         return True
 
     def cancel_navigation(self) -> bool:
-        request = CancelGoal.Request()
-        request.goal_info = GoalInfo()
-        response = self._call_service(
-            self._cancel_client, request, timeout_sec=1.0
-        )
-        return bool(
-            response
-            and response.return_code == CancelGoal.Response.ERROR_NONE
+        self.set_scan_frozen(True)
+        with self._lock:
+            self._published_goal_id = None
+            self._published_bundle_sha = None
+        return True
+
+    def publish_pct_path(self, goal_id: str, points, bundle_sha: str) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            tf_ready = bool(
+                self._state.get("localization_ready") is True
+                and self._map_to_odom_at is not None
+                and now - self._map_to_odom_at <= TF_STATUS_TIMEOUT_SEC
+            )
+        if not tf_ready or not _valid_path_binding(goal_id, points, bundle_sha):
+            return False
+        stamp = self._node.get_clock().now().to_msg()
+        message = Path()
+        message.header.frame_id = "map"
+        message.header.stamp = stamp
+        for x, y, z in points:
+            pose = PoseStamped()
+            pose.header.frame_id = "map"
+            pose.header.stamp = stamp
+            pose.pose.position.x = float(x)
+            pose.pose.position.y = float(y)
+            pose.pose.position.z = float(z)
+            pose.pose.orientation.w = 1.0
+            message.poses.append(pose)
+        self._pct_path_publisher.publish(message)
+        with self._lock:
+            self._published_goal_id = goal_id
+            self._published_bundle_sha = bundle_sha.lower()
+        return True
+
+    def set_scan_frozen(self, frozen: bool) -> bool:
+        frozen = bool(frozen)
+        with self._lock:
+            if not frozen and not self._navigation_authorized:
+                return False
+        message = Bool()
+        message.data = frozen
+        self._freeze_publisher.publish(message)
+        with self._lock:
+            self._scan_frozen = frozen
+            self._state["scan_frozen"] = frozen
+        if frozen:
+            self.revoke_navigation()
+        return True
+
+    def authorize_navigation(
+        self, goal_id: str, bundle_sha: str, *, ttl_sec: float = 0.5
+    ) -> bool:
+        with self._lock:
+            if (goal_id, str(bundle_sha).lower()) != (
+                self._published_goal_id,
+                self._published_bundle_sha,
+            ):
+                return False
+        return self._publish_authorization(
+            "authorize", goal_id, bundle_sha, ttl_sec=ttl_sec
         )
 
-    def navigate_to_pose(self, x: float, y: float, yaw: float) -> bool:
-        goal = NavigateToPose.Goal()
-        goal.pose = self._pose_stamped(x, y, yaw)
-        return self._send_action_goal(self._navigate_to_pose_client, goal)
-
-    def navigate_through_poses(self, poses: list[dict[str, float]]) -> bool:
-        goal = MultiNavigationAction.Goal()
-        goal.poses = [
-            self._pose_stamped(pose["x"], pose["y"], pose["yaw"])
-            for pose in poses
-        ]
-        return self._send_action_goal(
-            self._navigate_through_poses_client, goal
+    def heartbeat_navigation(
+        self, goal_id: str, bundle_sha: str, *, ttl_sec: float = 0.5
+    ) -> bool:
+        with self._lock:
+            if not self._navigation_authorized or (
+                goal_id,
+                str(bundle_sha).lower(),
+            ) != (self._published_goal_id, self._published_bundle_sha):
+                return False
+        return self._publish_authorization(
+            "heartbeat", goal_id, bundle_sha, ttl_sec=ttl_sec
         )
+
+    def revoke_navigation(self) -> None:
+        message = String()
+        message.data = json.dumps({"action": "revoke"}, separators=(",", ":"))
+        self._navigation_authorization_publisher.publish(message)
+        with self._lock:
+            self._navigation_authorized = False
+            self._state["navigation_authorized"] = False
+
+    def _publish_authorization(
+        self, action: str, goal_id: str, bundle_sha: str, *, ttl_sec: float
+    ) -> bool:
+        if (
+            action not in {"authorize", "heartbeat"}
+            or not isinstance(goal_id, str)
+            or GOAL_ID_PATTERN.fullmatch(goal_id) is None
+            or not isinstance(bundle_sha, str)
+            or BUNDLE_SHA_PATTERN.fullmatch(bundle_sha) is None
+            or not isinstance(ttl_sec, (int, float))
+            or isinstance(ttl_sec, bool)
+            or not math.isfinite(ttl_sec)
+            or not 0.0 < ttl_sec <= 1.0
+        ):
+            return False
+        message = String()
+        message.data = json.dumps(
+            {
+                "action": action,
+                "goal_id": goal_id,
+                "bundle_sha": bundle_sha.lower(),
+                "ttl_sec": float(ttl_sec),
+            },
+            separators=(",", ":"),
+        )
+        self._navigation_authorization_publisher.publish(message)
+        with self._lock:
+            self._navigation_authorized = True
+            self._state["navigation_authorized"] = True
+        return True
 
     def set_initial_pose(self, x: float, y: float, yaw: float) -> bool:
         message = PoseWithCovarianceStamped()
@@ -370,6 +541,7 @@ class RclpyRosAdapter:
         if self._closed:
             return
         try:
+            self.set_scan_frozen(True)
             self.manual_command(0.0, 0.0, 0.0)
         finally:
             self._executor.shutdown(timeout_sec=1.0)
@@ -383,29 +555,6 @@ class RclpyRosAdapter:
         if not client.wait_for_service(timeout_sec=min(0.5, timeout_sec)):
             return None
         future = client.call_async(request)
-        deadline = time.monotonic() + timeout_sec
-        while not future.done() and time.monotonic() < deadline:
-            time.sleep(0.01)
-        if not future.done():
-            return None
-        try:
-            return future.result()
-        except Exception:
-            return None
-
-    def _send_action_goal(self, client, goal, *, timeout_sec: float = 2.0):
-        if not client.wait_for_server(timeout_sec=min(0.5, timeout_sec)):
-            return False
-        future = client.send_goal_async(goal)
-        result = self._wait_future(future, timeout_sec=timeout_sec)
-        if result is None or not result.accepted:
-            return False
-        with self._lock:
-            self._state["nav2_status"] = "ACCEPTED"
-        return True
-
-    @staticmethod
-    def _wait_future(future, *, timeout_sec: float):
         deadline = time.monotonic() + timeout_sec
         while not future.done() and time.monotonic() < deadline:
             time.sleep(0.01)
@@ -492,20 +641,18 @@ class RclpyRosAdapter:
                 "vyaw": float(message.twist.twist.angular.z),
             }
 
-    def _nav_status_callback(self, message) -> None:
-        statuses = [int(item.status) for item in message.status_list]
-        if any(status == 2 for status in statuses):
-            value = "EXECUTING"
-        elif any(status == 3 for status in statuses):
-            value = "CANCELING"
-        elif any(status == 1 for status in statuses):
-            value = "ACCEPTED"
-        elif statuses:
-            value = NAV_STATUS_NAMES.get(statuses[-1], "UNKNOWN")
-        else:
-            value = "IDLE"
+    def _map_to_odom_callback(self, _message) -> None:
         with self._lock:
-            self._state["nav2_status"] = value
+            self._map_to_odom_at = time.monotonic()
+
+    def _bspline_callback(self, _message) -> None:
+        with self._lock:
+            self._bspline_at = time.monotonic()
+
+    def _freeze_callback(self, message) -> None:
+        with self._lock:
+            self._scan_frozen = bool(message.data)
+            self._state["scan_frozen"] = self._scan_frozen
 
     def _low_state_callback(self, message) -> None:
         battery = None
