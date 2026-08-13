@@ -5,7 +5,7 @@ EXIT_BASE=10
 EXIT_CONTROL=20
 EXIT_PERCEPTION=30
 EXIT_LOCALIZATION=40
-EXIT_NAV2=50
+EXIT_SCAN=50
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=go2_env.sh
@@ -28,9 +28,8 @@ route_uses() {
   ip route get "$1" 2>/dev/null | grep -Eq " dev $2( |$)"
 }
 
-check_base() {
-  local failed=0
-  local synchronized
+check_host() {
+  local failed=0 synchronized
   synchronized="$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)"
   [[ "${synchronized}" == "yes" ]] || {
     bad "host time is not NTP-synchronized (NTPSynchronized=${synchronized:-unknown})"
@@ -40,17 +39,35 @@ check_base() {
   has_address eth1 192.168.1.5 || { bad "eth1 must own 192.168.1.5"; failed=1; }
   route_uses 192.168.1.158 eth1 || { bad "MID360S route must use eth1"; failed=1; }
   route_uses 1.1.1.1 wlan0 || { bad "default route must use wlan0"; failed=1; }
-  python3 "${GO2_WORKSPACE}/scripts/map_bundle.py" validate \
-    "${GO2_WORKSPACE}/maps" >/dev/null || {
-      bad "canonical map bundle validation failed"
-      failed=1
-    }
   (( failed == 0 )) || return "${EXIT_BASE}"
-  ok "time, management/radar network, and map bundle"
+  ok "time and management/radar network"
+}
+
+check_bundle() {
+  local active bundle_id manifest_sha bundle_root
+  active="$(python3 "${GO2_WORKSPACE}/scripts/map_bundle.py" validate-active-3d "${GO2_WORKSPACE}/maps")" || return "${EXIT_BASE}"
+  IFS=$'\t' read -r bundle_id manifest_sha < <(
+    python3 -c 'import json,sys; p=json.load(sys.stdin); print(p["active_bundle"], p["bundle_manifest_sha256"], sep="\t")' \
+      <<<"${active}"
+  )
+  bundle_root="${GO2_WORKSPACE}/maps/bundles/${bundle_id}"
+  [[ -f "${bundle_root}/bundle_manifest.json" && -f "${bundle_root}/pct_native_manifest.json" ]] || {
+    bad "active PCT bundle payload is incomplete"
+    return "${EXIT_BASE}"
+  }
+  [[ "$(sha256sum "${bundle_root}/bundle_manifest.json" | cut -d' ' -f1)" == "${manifest_sha}" ]] || {
+    bad "active bundle hash changed after validation"
+    return "${EXIT_BASE}"
+  }
+  python3 "${GO2_WORKSPACE}/scripts/3d_nav/pct_plan_route.py" --help >/dev/null || {
+    bad "PCT route runtime is unavailable"
+    return "${EXIT_BASE}"
+  }
+  ok "active bundle ${bundle_id} hash ${manifest_sha} and PCT runtime"
 }
 
 check_control() {
-  local failed=0
+  local failed=0 gateway_status
   has_address eth0 192.168.123.5 || { bad "eth0 must own 192.168.123.5"; failed=1; }
   route_uses 192.168.123.18 eth0 || { bad "internal gateway route must use eth0"; failed=1; }
   route_uses 192.168.123.161 eth0 || { bad "Go2 route must use eth0"; failed=1; }
@@ -58,10 +75,7 @@ check_control() {
     bad "go2-motion-sender.service is inactive"
     failed=1
   }
-  local gateway_status
-  gateway_status="$(
-    timeout 4 ros2 topic echo --once /go2_cmd_vel_gateway/status 2>/dev/null || true
-  )"
+  gateway_status="$(timeout 4 ros2 topic echo --once /go2_cmd_vel_gateway/status 2>/dev/null || true)"
   grep -q '"gateway_link"[[:space:]]*:[[:space:]]*"online"' <<<"${gateway_status}" || {
     bad "gateway ACK link is not online"
     failed=1
@@ -70,8 +84,12 @@ check_control() {
     bad "estop_latched is true or gateway status is stale"
     failed=1
   }
+  grep -q '"navigation_authorized"[[:space:]]*:[[:space:]]*false' <<<"${gateway_status}" || {
+    bad "navigation authorization must be revoked during preflight"
+    failed=1
+  }
   (( failed == 0 )) || return "${EXIT_CONTROL}"
-  ok "control route, ACK, and emergency-stop state"
+  ok "control route, sender/gateway ACK, e-stop, and revoked authorization"
 }
 
 topic_fresh() {
@@ -85,12 +103,12 @@ tf_available() {
 }
 
 check_perception() {
-  local failed=0
-  for topic in /Odometry /cloud_registered /cloud_registered_body /odom /scan; do
+  local failed=0 topic
+  for topic in /Odometry /cloud_registered /odom; do
     topic_fresh "${topic}" || { bad "topic is missing or stale: ${topic}"; failed=1; }
   done
   (( failed == 0 )) || return "${EXIT_PERCEPTION}"
-  ok "Livox, FAST-LIO2, odometry bridge, and scan topics"
+  ok "Livox, FAST-LIO2, and odometry topics"
 }
 
 check_localization() {
@@ -99,39 +117,42 @@ check_localization() {
     return "${EXIT_LOCALIZATION}"
   }
   tf_available map base_link || {
-      bad "TF check failed: tf2_echo map base_link"
-      return "${EXIT_LOCALIZATION}"
-    }
+    bad "TF check failed: tf2_echo map base_link"
+    return "${EXIT_LOCALIZATION}"
+  }
   ok "localization and map -> odom -> base_link TF"
 }
 
-check_nav2() {
-  local failed=0 node
-  for node in map_server planner_server controller_server recoveries_server bt_navigator waypoint_follower; do
-    ros2 lifecycle get "/${node}" 2>/dev/null | grep -qi active || {
-      bad "Nav2 lifecycle node is not active: ${node}"
-      failed=1
-    }
-  done
-  ros2 action list 2>/dev/null | grep -Fxq /navigate_to_pose || {
-    bad "missing action /navigate_to_pose"
-    failed=1
+check_scan() {
+  local frozen
+  ros2 node list 2>/dev/null | grep -Fxq /scan_planner || {
+    bad "SCAN planner node is missing: /scan_planner"
+    return "${EXIT_SCAN}"
   }
-  ros2 topic info /map 2>/dev/null | grep -Eq 'Publisher count: [1-9]' || {
-    bad "/map has no publisher"
-    failed=1
+  ros2 node list 2>/dev/null | grep -Fxq /closed_loop_controller || {
+    bad "SCAN controller node is missing: /closed_loop_controller"
+    return "${EXIT_SCAN}"
   }
-  (( failed == 0 )) || return "${EXIT_NAV2}"
-  ok "Nav2 lifecycle, map owner, and navigation action"
+  frozen="$(timeout 4 ros2 topic echo --once /go2_3d_nav/execution_frozen 2>/dev/null || true)"
+  grep -Eq 'data:[[:space:]]*true' <<<"${frozen}" || {
+    bad "SCAN execution is not frozen"
+    return "${EXIT_SCAN}"
+  }
+  ros2 topic info /cmd_vel 2>/dev/null | grep -Eq 'Publisher count:[[:space:]]*1$' || {
+    bad "/cmd_vel must have exactly one SCAN publisher"
+    return "${EXIT_SCAN}"
+  }
+  ok "SCAN nodes, frozen state, and unique /cmd_vel publisher"
 }
 
 case "${STAGE}" in
-  base) check_base ;;
-  preflight) check_base && check_control ;;
+  mapping) check_host ;;
+  base) check_host && check_bundle ;;
+  preflight) check_host && check_bundle && check_control ;;
   perception) check_perception ;;
   localization) check_localization ;;
-  nav2) check_nav2 ;;
-  runtime) check_perception && check_localization && check_nav2 && check_control ;;
-  all) check_base && check_control && check_perception && check_localization && check_nav2 ;;
+  scan) check_scan ;;
+  runtime) check_perception && check_localization && check_scan && check_control ;;
+  all) check_host && check_bundle && check_control && check_perception && check_localization && check_scan ;;
   *) bad "unknown stage: ${STAGE}"; exit 2 ;;
 esac

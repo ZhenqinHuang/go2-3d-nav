@@ -1,131 +1,60 @@
-# 部署与网络
+# 部署、切换与回滚
 
-## 固定地址
+## 网络约定
 
-| 接口/设备 | 地址 | 路由职责 |
+| 接口/设备 | 地址 | 职责 |
 |---|---:|---|
 | Jetson `wlan0` | `192.168.0.101/24` | SSH、Web、默认路由 |
-| Jetson `eth0` | `192.168.123.5/24` | Go2 控制专网，无默认网关 |
-| Jetson `eth1` | `192.168.1.5/24` | MID360S 专网，无默认网关 |
-| 内载 Ubuntu | `192.168.123.18/24` | UDP 安全网关 |
+| Jetson `eth0` | `192.168.123.5/24` | Go2 控制专网 |
+| Jetson `eth1` | `192.168.1.5/24` | MID360S 专网 |
+| 内载 gateway | `192.168.123.18/24` | UDP 安全网关 |
 | Go2 下位机 | `192.168.123.161/24` | Sport API |
-| MID360S | `192.168.1.158/24` | 激光雷达 |
+| MID360S | `192.168.1.158/24` | 雷达 |
 
-Unitree DDS 的网卡配置保持 `eth0`。预期路由：
+## 构建与安装
 
-```bash
-ip route get 192.168.123.18
-ip route get 192.168.123.161
-ip route get 192.168.1.158
-ip route get 1.1.1.1
-```
-
-前两项必须走 `eth0`，雷达必须走 `eth1`，互联网默认路由必须走 `wlan0`。
-
-## 构建
-
-目标平台是 Jetson Ubuntu/ROS 2。不要把 Windows 的缓存、构建目录或 frontend `dist` 当作源码复制。
+候选版本必须在独立 staging 目录和独立 install prefix 构建。安装脚本只复制 unit/config 并执行 daemon reload；不会 enable、start、stop 或 restart 服务。
 
 ```bash
-cd /home/nvidia/Go2_Nav_ws
+cd /home/nvidia/Go2_Nav_ws_staging/<commit>-<timestamp>
 rosdep install --from-paths src --ignore-src -r -y
 colcon build --symlink-install
 source install/setup.bash
+python3 -m pytest -q test/interface src/Go2_control_gateway/test src/Go2_web_console/test
+bash scripts/install.sh --services
 ```
 
-Web 前端在其包目录单独安装依赖并生成 production bundle。部署时由 `go2-console.service` 提供端口 `8080`，只读 rosbridge 绑定 `127.0.0.1:9090`。
+Web production bundle 在开发机完成测试和构建后随源码提交；Jetson 不需要临时运行开发服务器。
 
-## 服务边界
+## 切换门禁
 
-- `go2-console.service`：Web 后端和静态文件；
-- `go2-console-rosbridge.service`：仅回环只读桥；
-- `go2-motion-sender.service`：外载 UDP sender；
-- 内载 `go2_cmd_gateway`：UDP 到 SportClient；
-- PTP 服务：可选，不代替主机 NTP 时间有效性检查。
+Task 15 需要新的明确授权和现场操作员。切换前只读备份：
 
-切换正式服务前，先在版本化 staging 目录构建和执行零速度 smoke test。保留当前 unit 文件和源码路径作为回滚目标。
+- 当前 workspace commit/diff、service unit 内容与状态；
+- PCT/SCAN 固定提交、本地兼容补丁和 runtime audit；
+- active bundle pointer、manifest 和 hash；
+- 网络路由、sender/gateway 状态和回滚 release 路径。
 
-## 已验证 staging
+然后在 staging 中执行零运动门禁：active bundle、TF、PCT runtime、SCAN 节点、冻结状态、唯一 `/cmd_vel` 发布者、ACK、急停和授权撤销全部通过。失败时不切换。
 
-```text
-/home/nvidia/Go2_Nav_ws_staging/go2-nav-a9e7854-20260810T1550
-SHA-256: 4a7fd30ee5df4d4d5a2b128da86fae177dc50f44ac843e987ee86191e6580b70
-```
+## 受控切换
 
-该目录已经通过 [2026-08-10 验证报告](verification-report-2026-08-10.md)中的零运动检查。
-带 `REJECTED-map-crlf` 后缀的旧目录不得部署。
+1. 用 `scripts/stop_all.sh` 正常冻结并停止旧导航。
+2. 保存旧 release 链接和 unit 文件到时间戳回滚目录。
+3. 原子替换 active release 链接，安装候选 unit，执行 daemon reload。
+4. 仅按现场检查表逐个启动必要服务；不自动启动导航。
+5. 运行 `scripts/check_system.sh --stage base`，再启动冻结导航并运行 runtime 检查。
+6. 完成安全停止演练后，才允许单独的低速短距离用例。
 
-## 正式切换命令（尚未执行）
+## 回滚
 
-先构建 release。目标机无 npm，但仓库已包含经过验证的 production bundle，构建脚本会检查后
-跳过前端重建。
+1. 急停并执行 `scripts/stop_all.sh`。
+2. 停止候选 Web/sender/navigation 服务。
+3. 将候选 release 链接和 unit 移入回滚目录，不直接删除。
+4. 恢复旧 workspace/release 链接、旧 unit 和旧 active map pointer。
+5. daemon reload 后只恢复诊断所需服务。
+6. 重新执行 base/runtime 检查；未经新确认不得恢复导航运动。
 
-```bash
-set -Eeuo pipefail
-RELEASE=/home/nvidia/Go2_Nav_ws_staging/go2-nav-a9e7854-20260810T1550
-STAMP="$(date +%Y%m%d_%H%M%S)"
-ROLLBACK="/home/nvidia/Go2_Nav_ws_rollbacks/pre-a9e7854-${STAMP}"
+## 当前状态
 
-cd "$RELEASE"
-python3 scripts/map_bundle.py validate maps
-bash scripts/install.sh
-
-mkdir -p "$ROLLBACK/systemd" "$ROLLBACK/new-units"
-sudo cp -a /etc/systemd/system/go2-console.service "$ROLLBACK/systemd/"
-sudo cp -a /etc/systemd/system/go2-console-rosbridge.service "$ROLLBACK/systemd/"
-sudo cp -a /etc/systemd/system/go2-motion-sender.service "$ROLLBACK/systemd/"
-
-sudo systemctl stop go2-navigation.service go2-mapping.service 2>/dev/null || true
-sudo systemctl stop go2-console.service go2-console-rosbridge.service go2-motion-sender.service
-
-test -d /home/nvidia/Go2_Nav_ws
-test ! -L /home/nvidia/Go2_Nav_ws
-sudo mv /home/nvidia/Go2_Nav_ws "$ROLLBACK/workspace"
-sudo ln -s "$RELEASE" /home/nvidia/Go2_Nav_ws
-
-sudo install -m 0644 src/Go2_web_console/systemd/go2-console.service /etc/systemd/system/
-sudo install -m 0644 src/Go2_web_console/systemd/go2-console-rosbridge.service /etc/systemd/system/
-sudo install -m 0644 src/Go2_control_gateway/systemd/go2-motion-sender.service /etc/systemd/system/
-sudo install -m 0644 src/Go2_bringup/systemd/go2-navigation.service /etc/systemd/system/
-sudo install -m 0644 src/Go2_bringup/systemd/go2-mapping.service /etc/systemd/system/
-sudo install -m 0644 src/Go2_time_sync/config/ptp_sync.service /etc/systemd/system/
-sudo systemctl daemon-reload
-
-sudo systemctl enable go2-console-rosbridge.service go2-console.service go2-motion-sender.service
-sudo systemctl start go2-console-rosbridge.service go2-console.service go2-motion-sender.service
-```
-
-切换后不自动启动导航、建图或 PTP。先检查 Web、地图和控制状态；`eth0`、ACK、定位和急停状态
-全部通过后，才允许另行启动导航。
-
-```bash
-curl -f http://192.168.0.101:8080/
-bash scripts/check_system.sh --stage base
-systemctl --no-pager --full status go2-console.service go2-motion-sender.service
-```
-
-## 回滚命令
-
-以下命令假设使用上节生成的同一个 `ROLLBACK` 路径。所有新文件均移动到回滚目录，不直接
-删除。
-
-```bash
-set -Eeuo pipefail
-ROLLBACK=/home/nvidia/Go2_Nav_ws_rollbacks/pre-a9e7854-<切换时间戳>
-
-sudo systemctl stop go2-navigation.service go2-mapping.service 2>/dev/null || true
-sudo systemctl stop go2-console.service go2-console-rosbridge.service go2-motion-sender.service
-
-test -L /home/nvidia/Go2_Nav_ws
-sudo mv /home/nvidia/Go2_Nav_ws "$ROLLBACK/release-link"
-sudo mv "$ROLLBACK/workspace" /home/nvidia/Go2_Nav_ws
-
-sudo mv /etc/systemd/system/go2-navigation.service "$ROLLBACK/new-units/" 2>/dev/null || true
-sudo mv /etc/systemd/system/go2-mapping.service "$ROLLBACK/new-units/" 2>/dev/null || true
-sudo mv /etc/systemd/system/ptp_sync.service "$ROLLBACK/new-units/" 2>/dev/null || true
-sudo install -m 0644 "$ROLLBACK/systemd/go2-console.service" /etc/systemd/system/
-sudo install -m 0644 "$ROLLBACK/systemd/go2-console-rosbridge.service" /etc/systemd/system/
-sudo install -m 0644 "$ROLLBACK/systemd/go2-motion-sender.service" /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl start go2-console-rosbridge.service go2-console.service go2-motion-sender.service
-```
+Jetson service cutover 和 physical motion 尚未执行。本地代码完成和 fixture 验证不能替代现场 staging、零运动检查、低速闭环与回滚演练。

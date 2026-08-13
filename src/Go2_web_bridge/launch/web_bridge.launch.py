@@ -1,8 +1,7 @@
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument
-from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
-from launch_ros.substitutions import FindPackageShare
 
 
 def generate_launch_description():
@@ -25,9 +24,8 @@ def generate_launch_description():
 
     server_url_arg = DeclareLaunchArgument(
         'server_url',
-        default_value='ws://121.40.212.85:30100/ws/source'
-                      '?token=c7e4a9d2b5f1c8e3a6d4b7f2c9a1e5d8&source_id=dog_001',
-        description='WebSocket server URL',
+        default_value='',
+        description='Optional authenticated WebSocket URL; empty disables the bridge',
     )
     odom_topic_arg = DeclareLaunchArgument(
         'odom_topic', default_value='/odom',
@@ -49,14 +47,6 @@ def generate_launch_description():
         'reconnect_delay_sec', default_value='5.0',
         description='WebSocket 断线重连等待时间 (s)',
     )
-    waypoints_file_arg = DeclareLaunchArgument(
-        'waypoints_file',
-        default_value=PathJoinSubstitution([
-            FindPackageShare('Go2_web_bridge'), 'config', 'waypoints.yaml'
-        ]),
-        description='导航点位配置文件路径',
-    )
-
     web_bridge_node = Node(
         package='Go2_web_bridge',
         executable='web_bridge_node.py',
@@ -69,7 +59,6 @@ def generate_launch_description():
             'odom_publish_hz': LaunchConfiguration('odom_publish_hz'),
             'nav_status_publish_hz': LaunchConfiguration('nav_status_publish_hz'),
             'reconnect_delay_sec': LaunchConfiguration('reconnect_delay_sec'),
-            'waypoints_file': LaunchConfiguration('waypoints_file'),
         }],
     )
 
@@ -98,7 +87,6 @@ def generate_launch_description():
         odom_hz_arg,
         nav_hz_arg,
         reconnect_arg,
-        waypoints_file_arg,
         web_bridge_node,
         tts_node,
     ])

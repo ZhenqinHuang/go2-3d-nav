@@ -1,45 +1,6 @@
-# 地图工作流
+# 三维地图与 Tomogram 工作流
 
-## 一套地图，两个用途
-
-同一次 FAST-LIO2 建图必须生成：
-
-```text
-maps/MID360.pcd       # 三维 ICP 定位
-maps/MID360_map.pgm   # Nav2 栅格图像
-maps/MID360_map.yaml  # Nav2 地图元数据
-maps/map_manifest.yaml
-```
-
-不能将旧 PCD 与新 PGM/YAML 混用，否则 `map` 原点和机器人定位可能不一致。
-
-## 建图
-
-```bash
-ros2 launch livox_ros_driver2 msg_MID360s_launch.py
-ros2 launch fast_lio mapping.launch.py \
-  config_path:=/home/nvidia/ws_fastlio2/src/FAST_LIO_ROS2/config \
-  config_file:=mid360.yaml rviz:=true
-```
-
-建图结束后，把新 PCD 和由该 PCD 生成的 PGM/YAML 写入 staging。不要直接覆盖当前 active 文件。
-
-## 激活规则
-
-地图工具必须依次完成：
-
-1. 验证 PCD/PGM/YAML 都存在且非空；
-2. 验证 YAML 的 `image` 指向同一 bundle 的 PGM；
-3. 计算 SHA-256 并写 Manifest；
-4. 将当前 active bundle 移入 `maps/archive/<timestamp>/`；
-5. 原子提升 staging bundle；
-6. 再次校验 active bundle。
-
-启动 ICP 和 Nav2 时只接受校验通过的 active bundle。历史地图默认不进入源码版本库。
-
-## 三维 PCT bundle（schema 2）
-
-PCT/SCAN 生产链使用不可变目录，不覆盖上述兼容期 schema-1 文件：
+## Bundle 格式
 
 ```text
 maps/
@@ -54,31 +15,29 @@ maps/
   active.json
 ```
 
-生成器只在 staging 中写文件。完成后依次校验所有固定文件与 SHA-256，
-`fsync` 每个文件和 staging 目录，原子移动为 `bundles/<bundle_id>`，
-`fsync` bundles 目录，再写入并 `fsync` 同目录唯一临时指针、原子替换
-`active.json`，最后 `fsync` maps 目录。跨文件系统移动、重复 bundle ID、
-符号链接、额外文件或任一空文件都会拒绝激活；指针替换前发生错误时旧
-`active.json` 保持逐字节不变。
+bundle 不可变。`active.json` 绑定 bundle ID 和 manifest SHA-256；每次启动和规划前都重新验证路径、文件集合、大小和 hash。
+
+## 现场建图
+
+1. 在 Web 控制台开始建图，或运行 `bash scripts/start_mapping.sh`。
+2. 缓慢覆盖场地并形成闭环；确认 `/Odometry` 和 `/cloud_registered` 持续更新。
+3. 在 Web 点击“结束建图并生成 Tomogram”。页面依次显示：保存 PCD、生成 Tomogram、校验 bundle、原子激活、启动冻结导航。
+4. 只有全部步骤成功才替换 `active.json`。失败产物进入诊断目录，旧 active 指针保持不变。
+5. 成功后自动进入 `NAV_READY`，但 SCAN 仍冻结且速度为零。
+
+## 离线校验
 
 ```bash
-python3 scripts/map_bundle.py create-3d-manifest maps/staging/<session> \
-  --bundle-id <site-id>
+python3 scripts/map_bundle.py create-3d-manifest maps/staging/<session> --bundle-id <site-id>
 python3 scripts/map_bundle.py validate-3d maps/staging/<session>
 python3 scripts/map_bundle.py promote-3d maps/staging/<session> maps
 python3 scripts/map_bundle.py validate-active-3d maps
 ```
 
-每次进程启动必须执行 `validate-active-3d`，重新校验指针、manifest 和全部
-payload hash。校验失败时直接拒绝选择地图，不自动猜测或回退到其他目录。
+不要提交现场 PCD、Tomogram、bag、凭据或 build/install/log 目录。
 
-## 导航前检查
+## 失败处理
 
-```bash
-ros2 topic hz /odom
-ros2 topic hz /scan
-ros2 topic hz /map_to_odom
-ros2 run tf2_ros tf2_echo map base_link
-```
-
-除 topic 存在外，还必须检查消息新鲜度、TF 可查询性和定位是否剧烈跳变。
+- PCD 太小、PCT 超时、原生库 hash 改变或 metadata 不一致：停止激活，保留旧 active bundle。
+- 激活后定位或 SCAN 未就绪：保持冻结并进入 `SAFE_STOP/FAULT`，不回退猜测其他地图。
+- 需要回滚：停止导航，恢复上一版本 release 与其 active map pointer，再完整运行 `scripts/check_system.sh`。

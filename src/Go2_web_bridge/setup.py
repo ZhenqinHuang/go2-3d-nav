@@ -18,7 +18,7 @@ setup(
     zip_safe=True,
     maintainer='wangzheie',
     maintainer_email='wangzheie@example.com',
-    description='WebSocket bridge for Go2 robot navigation',
+    description='Optional read-only telemetry and TTS bridge for Go2',
     license='Apache-2.0',
     tests_require=['pytest'],
     entry_points={

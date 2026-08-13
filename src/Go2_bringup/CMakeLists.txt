@@ -6,8 +6,6 @@ find_package(ament_cmake REQUIRED)
 install(PROGRAMS
   check_system.sh
   go2_env.sh
-  run_keyboard_teleop.sh
-  run_web_bridge.sh
   start_mapping.sh
   start_navigation.sh
   stop_all.sh

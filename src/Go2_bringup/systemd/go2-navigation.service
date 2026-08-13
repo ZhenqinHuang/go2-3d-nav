@@ -1,5 +1,5 @@
 [Unit]
-Description=Go2 localization and Nav2 stack
+Description=Go2 PCT localization and frozen-by-default SCAN stack
 After=network-online.target time-sync.target go2-motion-sender.service
 Wants=network-online.target time-sync.target go2-motion-sender.service
 
@@ -9,7 +9,6 @@ User=nvidia
 Group=nvidia
 WorkingDirectory=/home/nvidia/Go2_Nav_ws
 Environment=GO2_WORKSPACE=/home/nvidia/Go2_Nav_ws
-Environment=CONTROLLER=dwb
 Environment=RVIZ=false
 ExecStart=/home/nvidia/Go2_Nav_ws/scripts/start_navigation.sh
 ExecStop=/home/nvidia/Go2_Nav_ws/scripts/stop_all.sh

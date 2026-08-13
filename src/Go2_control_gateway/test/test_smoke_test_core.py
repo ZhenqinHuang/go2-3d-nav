@@ -38,11 +38,11 @@ class FakeIo:
     def manual_command(self, vx, vy, vyaw):
         self.commands.append((vx, vy, vyaw))
 
-def status(*, link="online", ack_age=0.05, nav="IDLE"):
+def status(*, link="online", ack_age=0.05, navigation_authorized=False):
     return {
         "gateway_link": link,
         "last_ack_age_sec": ack_age,
-        "nav2_status": nav,
+        "navigation_authorized": navigation_authorized,
     }
 
 
@@ -78,7 +78,7 @@ def test_verified_motion_envelope_rejects_ineffective_speed_or_unsafe_limits(
     "unsafe",
     [
         status(link="offline"),
-        status(nav="EXECUTING"),
+        status(navigation_authorized=True),
         status(ack_age=0.41),
     ],
 )

@@ -9,7 +9,6 @@ import threading
 
 try:
     import rclpy
-    from action_msgs.msg import GoalStatusArray
     from geometry_msgs.msg import Twist
     from rclpy.executors import MultiThreadedExecutor
     from rclpy.node import Node
@@ -18,19 +17,8 @@ except ImportError:
     rclpy = None
 
 
-NAV_STATUS_NAMES = {
-    0: "UNKNOWN",
-    1: "ACCEPTED",
-    2: "EXECUTING",
-    3: "CANCELING",
-    4: "SUCCEEDED",
-    5: "CANCELED",
-    6: "ABORTED",
-}
-
-
 class RclpySmokeTestAdapter:
-    """Expose only gateway status, Nav2 state, and manual velocity."""
+    """Expose only gateway status, SCAN authorization, and manual velocity."""
 
     def __init__(self) -> None:
         if rclpy is None:
@@ -43,26 +31,18 @@ class RclpySmokeTestAdapter:
         self._state = {
             "gateway_link": "offline",
             "last_ack_age_sec": None,
-            "nav2_status": "IDLE",
+            "navigation_authorized": False,
         }
         self._node = Node("go2_motion_smoke_test_adapter")
         self._manual_publisher = self._node.create_publisher(
             Twist, "/go2/manual_cmd_vel", 10
         )
-        self._subscriptions = [
-            self._node.create_subscription(
-                String,
-                "/go2_cmd_vel_gateway/status",
-                self._gateway_status_callback,
-                10,
-            ),
-            self._node.create_subscription(
-                GoalStatusArray,
-                "/navigate_to_pose/_action/status",
-                self._nav_status_callback,
-                10,
-            ),
-        ]
+        self._subscriptions = [self._node.create_subscription(
+            String,
+            "/go2_cmd_vel_gateway/status",
+            self._gateway_status_callback,
+            10,
+        )]
         self._executor = MultiThreadedExecutor(num_threads=2)
         self._executor.add_node(self._node)
         self._spin_thread = threading.Thread(
@@ -108,18 +88,6 @@ class RclpySmokeTestAdapter:
             ack_age = status.get("last_ack_age_sec")
             if ack_age is None or isinstance(ack_age, (int, float)):
                 self._state["last_ack_age_sec"] = ack_age
-
-    def _nav_status_callback(self, message) -> None:
-        statuses = [int(item.status) for item in message.status_list]
-        if any(status == 2 for status in statuses):
-            value = "EXECUTING"
-        elif any(status == 3 for status in statuses):
-            value = "CANCELING"
-        elif any(status == 1 for status in statuses):
-            value = "ACCEPTED"
-        elif statuses:
-            value = NAV_STATUS_NAMES.get(statuses[-1], "UNKNOWN")
-        else:
-            value = "IDLE"
-        with self._lock:
-            self._state["nav2_status"] = value
+            authorized = status.get("navigation_authorized")
+            if isinstance(authorized, bool):
+                self._state["navigation_authorized"] = authorized

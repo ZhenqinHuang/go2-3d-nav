@@ -1,35 +1,40 @@
 # 启动与操作
 
-## 推荐启动
+## 启动
 
 ```bash
 cd /home/nvidia/Go2_Nav_ws
-bash scripts/check_system.sh
+bash scripts/check_system.sh --stage base
 bash scripts/start_navigation.sh
+bash scripts/check_system.sh --stage runtime
 ```
 
-首次调试仍可按终端拆分：Livox、FAST-LIO2、odom bridge、三维定位、pc2scan、控制网关、Nav2、Web。
+启动脚本校验 active bundle hash 和 PCT 路线工具，按 Livox、FAST-LIO2、odom bridge、三维定位、SCAN 顺序启动。SCAN 默认冻结；控制网络不可用时感知可以运行，但运动保持阻断。
 
-## 发送目标前的通过条件
+## 目标确认
 
-- `/map` 有且只有预期 map_server 发布；
-- `/odom`、`/scan`、`/map_to_odom` 持续更新且未超时；
-- `map -> base_link` 可查询且稳定；
-- Nav2 lifecycle active；
-- `go2-motion-sender` 有新鲜的内载 ACK；
-- Web 状态为 `ready`，急停未锁存；
-- 当前用户持有控制租约。
+1. 页面健康条必须显示 active bundle、TF、定位、点云、SCAN、唯一 `/cmd_vel` 发布者、sender/gateway ACK 和急停均正常。
+2. 持有控制租约的操作员在 Global View 选择目标。
+3. PCT 返回 hash 绑定的三维路线预览；检查路线、目标高度和有效期。
+4. 点击确认后，后端再次校验 bundle、路线、零速和全部健康门禁，然后发布同一条路径并解除冻结。
 
-## Web 控制
+`NAV_READY`、目标点击和预览成功都不会单独触发运动。
 
-访问 `http://192.168.0.101:8080`。手动方向键采用按住运动、释放归零；页面失焦、连接断开和租约超时都必须归零。
+## 取消、手动接管与急停
 
-只保留站立和趴下：两者均要求速度为零且导航停止，趴下需要二次确认。急停对所有已登录用户可用；复位要求持有租约且系统重新通过健康检查。
+- 取消导航：冻结 SCAN、撤销 sender 授权、发送零速并保留当前地图。
+- 手动接管：先执行同一取消序列，再允许现有固定手动控制 API；页面失焦、断连或租约过期归零。
+- 急停：任何已登录操作员可触发；外载和内载均锁存。排除故障并重新通过健康检查后，持有租约的操作员才能复位。
+- 定位、点云、SCAN telemetry、ACK 或授权 heartbeat 变旧：自动进入安全停止，禁止新目标。
 
-## 首次实机目标
+## 安全停止
 
-先验证急停和复位，再发送 0.5～1 m 的无遮挡目标。观察地图、点云、机器人位姿、局部代价地图和实际运动方向，确认一致后再扩大距离。
+```bash
+bash scripts/stop_all.sh
+```
 
-## 停止
+脚本先发布冻结、撤销导航授权和零速，再停止本项目 navigation/mapping process group。Web、sender、gateway 和时间服务保留供诊断；不要用无范围的全局 `pkill`。
 
-使用 `bash scripts/stop_all.sh`。停止顺序必须先取消导航、确认速度归零，再终止 Nav2 和感知进程。不要用模糊的全局 `pkill` 清理无关 ROS 进程。
+## 现场首次运动
+
+只有 Task 15 获得明确授权且现场操作员持有急停时才执行。先做零运动门禁，再分别测试短距离启动、取消、手动接管、障碍停止、定位丢失和 ACK 丢失；任一失败立即回滚并停止。

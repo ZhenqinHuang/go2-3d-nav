@@ -1,8 +1,15 @@
 from pathlib import Path
-import re
 
 
 ROOT = Path(__file__).resolve().parents[2]
+FORBIDDEN_2D_RUNTIME = (
+    "go2_nav2",
+    "nav2_bringup",
+    "MID360_map.yaml",
+    "go2_pc2scan",
+    "pointcloud_to_laserscan",
+    "/navigate_to_pose",
+)
 
 
 def read(relative: str) -> str:
@@ -21,28 +28,35 @@ def test_root_entry_scripts_are_thin_stable_wrappers():
         assert "Go2_bringup" in text or name == "check_system.sh"
         assert "unitree" not in text
         assert "192.168.123.99" not in text
+        assert not any(value in text for value in FORBIDDEN_2D_RUNTIME)
 
 
-def test_navigation_bringup_uses_canonical_order_and_udp_only():
+def test_navigation_bringup_starts_frozen_pct_scan_stack_in_canonical_order():
     script = read("src/Go2_bringup/start_navigation.sh")
     expected = (
         "livox_ros_driver2",
         "fast_lio",
         "odom_tf_bridge",
         "fast_lio_localization_ros2",
-        "go2_pc2scan",
-        "go2_nav2",
+        "go2_3d_nav_bringup",
     )
     positions = [script.index(value) for value in expected]
     assert positions == sorted(positions)
     assert "go2-motion-sender.service" in script
-    assert "MID360.pcd" in script
-    assert "MID360_map.yaml" in script
-    assert "go2_cmd_vel_bridge" not in script
-    assert "direct_sport" not in script
-    assert not re.search(r"\bsleep\s+(8|10|30|60)(?:\.0)?\b", script)
+    assert "validate-active-3d" in script
+    assert "active.json" in script
+    assert "scan_navigation.launch.py" in script
+    assert "start_frozen:=true" in script
     assert "wait_tf map base_link" in script
-    assert "timeout 20 ros2 run tf2_ros tf2_echo" not in script
+    assert not any(value in script for value in FORBIDDEN_2D_RUNTIME)
+
+
+def test_mapping_bringup_only_stages_a_three_dimensional_point_cloud():
+    script = read("src/Go2_bringup/start_mapping.sh")
+    assert "FAST-LIO" in script
+    assert "SESSION_PCD" in script
+    assert "Tomogram" in script
+    assert not any(value in script for value in FORBIDDEN_2D_RUNTIME)
 
 
 def test_system_check_has_actionable_readiness_stages():
@@ -56,21 +70,35 @@ def test_system_check_has_actionable_readiness_stages():
         "192.168.123.161",
         "192.168.1.158",
         "map_bundle.py",
+        "validate-active-3d",
+        "bundle_manifest.json",
+        "pct_native_manifest.json",
+        "pct_plan_route.py",
         "/Odometry",
         "/cloud_registered",
         "/odom",
-        "/scan",
         "/map_to_odom",
         "tf2_echo map base_link",
+        "/scan_planner",
+        "/closed_loop_controller",
+        "/go2_3d_nav/execution_frozen",
+        "ros2 topic info /cmd_vel",
         "go2-motion-sender.service",
         "/go2_cmd_vel_gateway/status",
+        "gateway_link",
         "estop_latched",
-        "ros2 lifecycle get",
-        "/navigate_to_pose",
+        "navigation_authorized",
     ):
         assert evidence in script
-    for code in ("EXIT_BASE=10", "EXIT_CONTROL=20", "EXIT_PERCEPTION=30", "EXIT_LOCALIZATION=40", "EXIT_NAV2=50"):
+    for code in (
+        "EXIT_BASE=10",
+        "EXIT_CONTROL=20",
+        "EXIT_PERCEPTION=30",
+        "EXIT_LOCALIZATION=40",
+        "EXIT_SCAN=50",
+    ):
         assert code in script
+    assert not any(value in script for value in FORBIDDEN_2D_RUNTIME)
 
 
 def test_formal_services_replace_vite_and_wait_for_time_validity():
@@ -90,8 +118,63 @@ def test_formal_services_replace_vite_and_wait_for_time_validity():
     assert "ExecStartPre=/bin/sleep" not in ptp
 
 
-def test_keyboard_direct_dds_maintenance_is_explicit_and_mutually_exclusive():
-    script = read("src/Go2_bringup/run_keyboard_teleop.sh")
-    assert "GO2_ALLOW_DIRECT_DDS" in script
-    assert "systemctl is-active --quiet go2-motion-sender.service" in script
-    assert "sleep 1" not in script
+def test_installers_never_enable_start_or_restart_services():
+    installers = list((ROOT / "scripts").glob("install*.sh")) + list(
+        (ROOT / "src").glob("**/scripts/install*.sh")
+    )
+    assert installers
+    for path in installers:
+        text = path.read_text(encoding="utf-8")
+        assert "systemctl enable" not in text
+        assert "systemctl start" not in text
+        assert "systemctl restart" not in text
+        assert "--now" not in text
+
+
+def test_obsolete_direct_dds_and_cloud_navigation_scripts_are_not_installed():
+    cmake = read("src/Go2_bringup/CMakeLists.txt")
+    assert "run_keyboard_teleop.sh" not in cmake
+    assert "run_web_bridge.sh" not in cmake
+
+
+def test_stop_freezes_scan_and_revokes_navigation_before_process_shutdown():
+    script = read("src/Go2_bringup/stop_all.sh")
+    freeze = script.index("/go2_3d_nav/execution_frozen")
+    revoke = script.index("/go2_3d_nav/navigation_authorization")
+    shutdown = script.index("systemctl stop")
+    assert freeze < shutdown
+    assert revoke < shutdown
+    assert "ros2 topic info /cmd_vel" in script
+    assert not any(value in script for value in FORBIDDEN_2D_RUNTIME)
+
+
+def test_optional_cloud_bridge_cannot_write_navigation_or_initial_pose():
+    bridge = read("src/Go2_web_bridge/Go2_web_bridge/web_bridge_node.py")
+    package = read("src/Go2_web_bridge/package.xml")
+    for forbidden in (
+        "PoseStamped",
+        "PoseWithCovarianceStamped",
+        "GoalStatusArray",
+        "/goal_pose",
+        "/initialpose",
+        "/navigate_to_pose",
+        "nav2_msgs",
+        "action_msgs",
+    ):
+        assert forbidden not in bridge
+        assert forbidden not in package
+    assert "/odom" in bridge
+    assert "/localization" in bridge
+    assert "/tts_text" in bridge
+
+
+def test_gateway_smoke_check_uses_scan_authorization_not_legacy_actions():
+    adapter = read("src/Go2_control_gateway/go2_control_gateway/smoke_test_adapter.py")
+    core = read("src/Go2_control_gateway/go2_control_gateway/smoke_test_core.py")
+    package = read("src/Go2_control_gateway/package.xml")
+    text = adapter + core + package
+    assert "navigation_authorized" in adapter
+    assert "GoalStatusArray" not in text
+    assert "nav2_status" not in text
+    assert "action_msgs" not in text
+    assert "nav2_msgs" not in text

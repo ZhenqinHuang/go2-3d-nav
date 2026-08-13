@@ -3,7 +3,7 @@
 <package format="3">
   <name>Go2_web_bridge</name>
   <version>0.1.0</version>
-  <description>WebSocket bridge between Go2 robot and remote server: forwards odometry/nav status upstream and receives navigation goals/text messages downstream.</description>
+  <description>Optional read-only odometry telemetry and TTS WebSocket bridge.</description>
   <maintainer email="wangzheie@example.com">wangzheie</maintainer>
   <license>Apache-2.0</license>
 
@@ -12,10 +12,7 @@
 
   <depend>rclpy</depend>
   <depend>nav_msgs</depend>
-  <depend>geometry_msgs</depend>
   <depend>std_msgs</depend>
-  <depend>nav2_msgs</depend>
-  <depend>action_msgs</depend>
 
   <export>
     <build_type>ament_cmake</build_type>

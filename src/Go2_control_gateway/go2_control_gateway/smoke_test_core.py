@@ -8,9 +8,6 @@ import time
 from typing import Callable, Mapping, Protocol
 
 
-ACTIVE_NAV_STATES = frozenset({"ACCEPTED", "EXECUTING", "CANCELING"})
-
-
 class SmokeTestAbort(RuntimeError):
     """Raised when a preflight or runtime safety condition is not satisfied."""
 
@@ -90,9 +87,8 @@ def _validate_status(
             f"ACK is missing or older than {ack_timeout_sec:.3f}s"
         )
 
-    nav_state = str(status.get("nav2_status", "UNKNOWN")).upper()
-    if nav_state in ACTIVE_NAV_STATES:
-        raise SmokeTestAbort(f"Nav2 is active ({nav_state})")
+    if status.get("navigation_authorized") is True:
+        raise SmokeTestAbort("SCAN navigation is authorized")
 
 def run_smoke_test(
     io: SmokeTestIo,

@@ -1,45 +1,32 @@
 # 故障排查
 
-## Web 在线但不能运动
-
-按 Web 显示的 `block_reason` 处理，不要仅看 systemd 的 `active`：
-
-| 状态 | 检查 |
+| Web 状态/症状 | 检查与处理 |
 |---|---|
-| `waiting_network` | `ip link show eth0`、`ip addr show eth0`、控制路由 |
-| `waiting_gateway_ack` | 内载是否上电、UDP 15000/15001、ACK 年龄 |
-| `waiting_localization` | `/map_to_odom`、TF 新鲜度、地图 PCD |
-| `nav2_not_ready` | lifecycle 状态和 action server |
-| `lease_held` | 当前操作员和租约超时 |
-| `estop_latched` | 排除原因后显式复位，不能靠刷新页面解除 |
+| `waiting_network` | 检查 `eth0`/`eth1` 地址和到 gateway、Go2、MID360S 的固定路由 |
+| `waiting_gateway_ack` / `stale_ack` | 检查 sender service、UDP 15000/15001、ACK 年龄；不要绕过 gateway |
+| `waiting_localization` / `localization_stale` | 校验 active PCD、`/map_to_odom` 和 `map -> odom -> base_link` |
+| `scan_stale` | 检查 `/scan_planner`、`/closed_loop_controller`、点云输入和 freeze telemetry |
+| `duplicate_cmd_vel_publisher` | `ros2 topic info /cmd_vel` 必须恰好一个 SCAN 发布者；停止未知发布者后重检 |
+| `estop_latched` | 排除原因后重新运行健康检查，再由租约持有者显式复位 |
+| `map_changed` | 取消目标并重新加载 active bundle；旧预览不可确认 |
+| `pct_timeout` / `goal_unreachable` | 保持冻结，检查 Tomogram、目标高度和 PCT 日志后重新预览 |
 
-Go2 断电造成 `eth0` 无载波时，sender 应保持等待而不是无限重启。
+## Tomogram 生成失败
 
-## 地图和机器人错位
+检查页面阶段和 `generation.log`。PCD、PCT runtime audit、原生 closure 或 metadata 任一不一致都会拒绝激活；不要手工覆盖 `active.json`。修复后重新建图，旧 active bundle 可继续用于诊断。
 
-1. 验证 `maps/map_manifest.yaml`；
-2. 确认定位实际加载 `maps/MID360.pcd`；
-3. 确认 Nav2 实际加载 `maps/MID360_map.yaml`；
-4. 检查是否存在源码目录 PCD 被旧 launch 默认值加载；
-5. 检查 `map -> odom -> base_link` 是否有重复 broadcaster。
+## 确认按钮不可用
 
-## 有 topic 但仍未就绪
+确认控制租约仍有效，route/bundle hash 未变化，预览未超过 15 秒，机器人速度为零，SCAN 冻结，ACK/定位/TF/点云均新鲜。不要通过延长 TTL 绕过过期预览。
 
-“Publisher count ≥ 1”不足以证明健康。检查频率和消息时间戳；进程退出后缓存的最后一条网关状态也必须超时失效。
+## 机器人未停
 
-## Nav2 发出速度但底盘不动
+先按急停，再执行 `bash scripts/stop_all.sh`。检查 sender 状态中的授权、active source、ACK 和 publisher count，以及内载 gateway watchdog 是否归零。不要切换到外载直连 DDS 掩盖故障。
 
-依次检查：
+## 回滚
 
-1. `/cmd_vel` 是否非零；
-2. sender 的 `active_source` 是否为 `navigation`；
-3. 是否被急停、定位或 ACK 门禁阻断；
-4. UDP 序号和 ACK 是否增长；
-5. 内载 gateway 是否执行 watchdog StopMove；
-6. `.18` 和 `.161` 是否都经 `eth0`。
-
-不要临时切到外载直连 DDS 来掩盖 UDP 链路故障。
+按 [部署文档](deployment.md) 恢复保存的 release 指针、unit 文件和 active map pointer。回滚后先运行 base/runtime 检查，不自动启动导航或发送目标。
 
 ## 时间异常
 
-如果日志时间为 1970、消息时间戳倒退或 TF extrapolation 大量出现，先修复 NTP/系统时间，再检查 PTP。系统时间无效时禁止生成或激活地图。
+日志为 1970、时间戳倒退或 TF extrapolation 大量出现时，先修复 NTP/系统时间。时间无效时禁止生成、激活或规划地图。

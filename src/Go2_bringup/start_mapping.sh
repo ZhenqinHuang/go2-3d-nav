@@ -11,7 +11,7 @@ FASTLIO_CONFIG="${FASTLIO_CONFIG:-${FASTLIO_WORKSPACE}/src/FAST_LIO_ROS2/config/
 LOG_DIR="${LOG_DIR:-${HOME}/.local/state/go2-navigation/mapping}"
 mkdir -p "${LOG_DIR}" "${GO2_WORKSPACE}/maps/staging"
 
-"${SCRIPT_DIR}/check_system.sh" --stage base
+"${SCRIPT_DIR}/check_system.sh" --stage mapping
 
 STAMP="$(date +%Y%m%d_%H%M%S)"
 SESSION_PCD="${GO2_WORKSPACE}/maps/staging/MID360_cli_${STAMP}.pcd"
@@ -71,5 +71,5 @@ wait_topic /cloud_registered 30
 wait_topic /Odometry 30
 
 echo "[mapping] ready; staged PCD target: ${SESSION_PCD}"
-echo "[mapping] use the Web console to stop, convert, validate and promote a map bundle"
+echo "[mapping] use the Web console to stop, build and validate the PCT Tomogram, then atomically activate it"
 wait

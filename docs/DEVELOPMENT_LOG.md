@@ -1,5 +1,18 @@
 # 开发日志
 
+## 2026-08-13：PCT/SCAN 生产控制台本地实现
+
+- `a70bfc0`：增加 hash 绑定的 PCT 预览/确认与固定后端控制入口。
+- `e53b917`：协调 PCT、冻结 SCAN、短 TTL sender 授权和 fail-closed 状态。
+- `36a5122`：补齐 SCAN 预检健康证据。
+- `864e7ee`：连接 PCT 路线与 SCAN 执行链。
+- `13e817d`：建立前端三维导航状态模型、fixture 和健康条数据。
+- `17bfab0`：实现 Global View、Local View、Tomogram 进度和目标确认界面。
+- `5a705ad`：删除 active Web runtime 中旧二维导航包和界面。
+- Task 13 脚本契约先得到预期 `5 failed, 2 passed`，扩展只读云桥和 SCAN 授权契约后为 `10 passed`；完整 interface 套件 `55 passed`，gateway 套件 `78 passed`。安装脚本不再自动启停服务。
+- Task 12 完整 Python 回归为 `405 passed`；前端 Vitest 为 `41 passed`，ESLint 无 warning/error，Vite production build 通过。
+- 本地开发期间未连接或修改 Jetson，未启动 ROS 节点、systemd 或任何运动接口。
+
 ## 2026-08-12：PCT/SCAN 生产控制台第一批实现
 
 - `a0e7394`：从已验证可行性分支冻结 PCT/SCAN 来源、Foxy 补丁和回归资产；随后补齐 provenance 工具声明的完整关键文件闭包。
@@ -120,8 +133,8 @@
 - 创建本开发日志并从根 README 链接。
 - 独立设计审查发现并修正：PCT 规划/确认 TOCTOU、SCAN freeze 单点依赖、缺少 plan-only 预览、目录未 `fsync` 的断电持久性缺口，以及 Nav2 清理词表不完整。最终设计采用绑定 route/bundle hash 的两阶段确认，并在现有 sender 增加默认拒绝、短 TTL 导航授权。
 
-### 当前边界
+### 当时边界
 
-- 本次只创建分支、备份和文档，没有修改功能代码。
-- 没有连接、启动、停止或修改 Jetson 服务。
-- 当前分支代码仍是 Nav2 基线；只有后续实现、staging 和实机门禁完成后才能宣称 PCT + SCAN 生产闭环可用。
+- 该文档提交当时只创建分支、备份和文档，没有修改功能代码。
+- 该阶段没有连接、启动、停止或修改 Jetson 服务。
+- 之后的本地实现进展见本日志顶部；Jetson staging 和实机门禁仍未执行。

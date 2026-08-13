@@ -16,10 +16,6 @@ set -u
 cd "${WORKSPACE_DIR}"
 colcon build --packages-select go2_web_console
 
-# Only Web services are stopped after their replacement build is ready.
-sudo systemctl stop go2-console.service 2>/dev/null || true
-sudo systemctl stop go2-console-rosbridge.service 2>/dev/null || true
-
 sudo install -d -m 0755 /etc/go2-console
 sudo install -m 0644 \
   "${PACKAGE_DIR}/config/cyclonedds_wlan0.xml" \
@@ -42,10 +38,7 @@ sudo install -m 0644 \
   "${PACKAGE_DIR}/systemd/go2-console-rosbridge.service" \
   /etc/systemd/system/go2-console-rosbridge.service
 sudo systemctl daemon-reload
-sudo systemctl enable --now go2-console-rosbridge.service
-sudo systemctl enable --now go2-console.service
-sudo systemctl --no-pager --full status go2-console-rosbridge.service
-sudo systemctl --no-pager --full status go2-console.service
 
-echo "[web-console] Ready at http://192.168.0.101:8080"
+echo "[web-console] units installed; no service was stopped, enabled, or started"
+echo "[web-console] follow docs/deployment.md for staged cutover and rollback"
 echo "[web-console] Motion gateway services were not changed."
