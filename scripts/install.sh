@@ -25,10 +25,8 @@ if [[ "${INSTALL_SERVICES}" == true ]]; then
     /etc/systemd/system/go2-console-rosbridge.service
   sudo install -m 0644 src/Go2_bringup/systemd/go2-navigation.service \
     /etc/systemd/system/go2-navigation.service
-  sudo install -m 0644 src/Go2_bringup/systemd/go2-mapping.service \
-    /etc/systemd/system/go2-mapping.service
   sudo systemctl daemon-reload
-  echo "[install] service templates installed but navigation/mapping were not started"
+  echo "[install] service templates installed but navigation was not started"
 fi
 
 echo "[install] source install/setup.bash"

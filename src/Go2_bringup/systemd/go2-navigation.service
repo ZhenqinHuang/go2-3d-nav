@@ -11,7 +11,7 @@ WorkingDirectory=/home/nvidia/Go2_Nav_ws
 Environment=GO2_WORKSPACE=/home/nvidia/Go2_Nav_ws
 Environment=RVIZ=false
 ExecStart=/home/nvidia/Go2_Nav_ws/scripts/start_navigation.sh
-ExecStop=/home/nvidia/Go2_Nav_ws/scripts/stop_all.sh
+ExecStop=/home/nvidia/Go2_Nav_ws/scripts/stop_all.sh --service-stop
 KillMode=control-group
 TimeoutStopSec=15
 Restart=on-failure

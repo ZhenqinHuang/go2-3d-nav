@@ -107,6 +107,44 @@ def test_plan_route_loads_existing_tomogram_and_binds_bundle(tmp_path, monkeypat
     assert FakePlanner.loads == 1
 
 
+def test_runtime_check_loads_hash_bound_tomogram_and_rechecks_closure(
+    tmp_path, monkeypatch
+):
+    module = load_module("pct_runtime_check", PLAN_SCRIPT)
+    active = active_record(module, tmp_path)
+    record = validated_bundle(active.manifest_sha256)
+    calls = {"bundle": 0, "native": 0, "checkout": 0}
+
+    def validate(root, expected):
+        calls["bundle"] += 1
+        return record
+
+    def verify_native(root, manifest):
+        calls["native"] += 1
+
+    def verify_checkout(root, audit=None):
+        calls["checkout"] += 1
+
+    monkeypatch.setattr(module, "validate_pct_bundle", validate)
+    monkeypatch.setattr(module, "verify_pct_checkout", verify_checkout)
+    monkeypatch.setattr(module, "verify_native_manifest_unchanged", verify_native)
+    monkeypatch.setattr(
+        module,
+        "import_planner",
+        lambda root, old_paths: (lambda: object(), FakePlanner),
+    )
+    FakePlanner.loads = 0
+
+    result = module.check_runtime(active)
+
+    assert result == {
+        "status": "ready",
+        "bundle_sha256": active.manifest_sha256,
+    }
+    assert calls == {"bundle": 2, "native": 2, "checkout": 2}
+    assert FakePlanner.loads == 1
+
+
 @pytest.mark.parametrize("position", [[float("nan"), 0.0], [0.0, float("inf")]])
 def test_plan_rejects_nonfinite_coordinates(tmp_path, monkeypatch, position):
     module = load_module("pct_plan_route", PLAN_SCRIPT)
@@ -371,6 +409,7 @@ def test_plan_source_never_rebuilds_or_exposes_motion():
     assert 'Path("/home/nvidia/PCT_planner")' in text
     assert 'Path("/home/nvidia/Go2_Nav_ws/config/3d_nav/pct_runtime_audit.json")' in text
     assert "configure_native_environment" in text
+    assert "--check-runtime" in text
     for forbidden in ("rclpy", "/cmd_vel", "/lowcmd", "/api/sport/request"):
         assert forbidden not in text
 

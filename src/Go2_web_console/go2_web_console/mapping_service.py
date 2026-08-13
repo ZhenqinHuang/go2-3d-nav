@@ -173,7 +173,7 @@ class MappingManager:
         if mapping_running:
             message = "正在建图，请缓慢移动 Go2 并尽量形成闭环"
         elif latest_pcd and latest_pcd.is_file():
-            message = "建图已停止，可以生成 2D 导航地图"
+            message = "建图已停止，可以生成 PCT Tomogram"
         elif lidar_running:
             message = "雷达在线，可以开始建图"
         else:

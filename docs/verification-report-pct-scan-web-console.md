@@ -22,21 +22,28 @@
 | pnpm | 11.19.0 |
 | Git | 2.52.0.windows.1 |
 
-本机没有可用 npm/npx；前端使用仓库已配置的 pnpm 执行等价 Vitest、ESLint 和 Vite 命令，没有安装新依赖。Bash 语法检查显式使用 `C:\Program Files\Git\bin\bash.exe`，避免默认 WSL 入口。
+本机没有可用 npm/npx；前端使用工作区自带的 pnpm 执行等价 Vitest、ESLint 和 Vite 命令，没有安装新依赖。Bash 语法检查通过 WSL 对 Git index 对应的 LF 内容执行，避免 Windows checkout 的 CRLF 干扰续行符。
 
 ## 自动化结果
 
 | 检查 | 结果 |
 |---|---|
-| `python -m pytest -q` | `410 passed in 11.06s`（最终复跑） |
+| `python -m pytest -q` | `413 passed in 11.91s`（复核修复后最终复跑） |
 | Task 14 指定 Python 子集 | `303 passed in 3.68s` |
 | `pnpm test -- --run` | 6 files，`41 passed` |
 | `pnpm run lint` | exit 0，无 warning/error |
 | `pnpm run build` | exit 0，88 modules；JS 830.38 kB，CSS 35.86 kB |
-| Git Bash `-n`：root/bringup/Web/gateway scripts | exit 0 |
+| Bash `-n`：本轮修改的 install/bringup scripts | exit 0 |
 | `git diff --check` | exit 0（Vite 生成文件换行归一化后无差异） |
 
 Vite 在 Windows 重写了两个已提交 production 文件的换行和 shader 尾随空白；归一化后这两个文件与 `HEAD` 完全一致，因此没有提交无语义的生成文件噪声。
+
+## 独立复核后的阻断修复
+
+- `stop_all.sh` 的冻结、撤销授权、零速和 topic 检查均使用 TERM 后强制 KILL 的硬超时；冻结发布显式使用 reliable + transient-local，与 SCAN 冻结订阅匹配。navigation unit 的 `ExecStop` 使用 `--service-stop`，不会递归停止自身。任何一项超时都不会阻止后续安全动作和进程停止。
+- `check_system.sh` 使用同样的 QoS 读取冻结 latch，不再以默认 volatile reader 判断安全状态。
+- 新增 `pct_plan_route.py --check-runtime`：验证活动 bundle hash，加载固定 PCT checkout、原生 closure 和当前 Tomogram，并在加载后再次验证 checkout、closure 和 bundle。`start_navigation.sh` 和 base check 不再把 `--help` 当作运行时证明。
+- 生产建图改为 Web 后端单一进程所有者。旧 shell 入口 fail-closed，竞争的 `go2-mapping.service` 不再安装，避免 CLI 启动 FAST-LIO 后 Web 无法接管停止与 Tomogram 激活。
 
 ## Fixture UI
 
@@ -59,7 +66,7 @@ production bundle 仅绑定 `127.0.0.1:4173`，访问 `/?fixture=1`。fixture �
 
 前端原始搜索只命中 `RosbridgeConnection.ts` 中用于固定 allowlist 订阅的 `ROSLIB.Topic`，以及测试文件中的禁止词。排除测试后搜索 `.publish(`、`/lowcmd`、`/api/sport/request`、`NavigateToPose` 返回 `NO_FRONTEND_RUNTIME_WRITE_MATCHES`。
 
-对 `src scripts` 排除 tests、docs、lockfile 和测试源码后搜索旧二维运行时词表，返回 `NO_ACTIVE_RUNTIME_MATCHES`。未过滤搜索的剩余结果仅属于：
+对 production launch、bringup、package manifests 和 Web 入口搜索旧二维运行时词表，没有活动 Nav2/二维启动路径。`scripts/map_bundle.py` 和 `MappingManager` 中仍保留不被 PCT/SCAN 流程调用的旧 schema 读取兼容代码，本轮没有扩大修改范围。其他未过滤结果属于：
 
 - 阻止回归的负向契约测试；
 - 2026-07 历史控制链文档和实施计划；

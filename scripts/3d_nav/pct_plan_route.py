@@ -46,6 +46,48 @@ class ActiveBundle(NamedTuple):
     pct_root: Path
 
 
+def _validate_bound_bundle(active_bundle: ActiveBundle) -> dict:
+    bound = validate_pct_bundle(active_bundle.root, active_bundle.manifest_sha256)
+    if bound["manifest_sha256"] != active_bundle.manifest_sha256:
+        raise ValueError("stale bundle SHA does not match active bundle")
+    return bound
+
+
+def _load_runtime(active_bundle: ActiveBundle, bound: dict):
+    pct_root = Path(active_bundle.pct_root).resolve(strict=True)
+    configure_native_environment(pct_root)
+    verify_pct_checkout(pct_root, PRODUCTION_PCT_AUDIT)
+    verify_native_manifest_unchanged(pct_root, bound["native_manifest"])
+    tomography_paths = [
+        str(pct_root / "tomography/scripts"),
+        str(pct_root / "tomography"),
+    ]
+    Config, TomogramPlanner = import_planner(pct_root, tomography_paths)
+    planner = TomogramPlanner(Config())
+    planner.tomo_dir = str(Path(active_bundle.root).resolve(strict=True)) + os.sep
+    planner.loadTomogram("tomogram")
+    return pct_root, planner
+
+
+def _revalidate_runtime(active_bundle: ActiveBundle, bound: dict, pct_root: Path):
+    verify_pct_checkout(pct_root, PRODUCTION_PCT_AUDIT)
+    verify_native_manifest_unchanged(pct_root, bound["native_manifest"])
+    rebound = _validate_bound_bundle(active_bundle)
+    if rebound["manifest_sha256"] != bound["manifest_sha256"]:
+        raise ValueError("active bundle changed during runtime validation")
+
+
+def check_runtime(active_bundle: ActiveBundle) -> dict:
+    """Load the audited native planner and the exact active Tomogram."""
+    bound = _validate_bound_bundle(active_bundle)
+    pct_root, _planner = _load_runtime(active_bundle, bound)
+    _revalidate_runtime(active_bundle, bound, pct_root)
+    return {
+        "status": "ready",
+        "bundle_sha256": active_bundle.manifest_sha256,
+    }
+
+
 def _finite_xy(name, value):
     if (
         not isinstance(value, (list, tuple))
@@ -76,29 +118,12 @@ def plan_route(
     if type(start_layer) is not int or type(goal_layer) is not int:
         raise ValueError("layer indices must be integers")
 
-    bound = validate_pct_bundle(
-        active_bundle.root, active_bundle.manifest_sha256
-    )
-    if bound["manifest_sha256"] != active_bundle.manifest_sha256:
-        raise ValueError("stale bundle SHA does not match active bundle")
+    bound = _validate_bound_bundle(active_bundle)
     metadata = bound["metadata"]
-    require_request_in_bounds(
-        start, goal, start_layer, goal_layer, metadata
-    )
+    require_request_in_bounds(start, goal, start_layer, goal_layer, metadata)
     check_cancelled(cancelled)
 
-    pct_root = Path(active_bundle.pct_root).resolve(strict=True)
-    configure_native_environment(pct_root)
-    verify_pct_checkout(pct_root, PRODUCTION_PCT_AUDIT)
-    verify_native_manifest_unchanged(pct_root, bound["native_manifest"])
-    tomography_paths = [
-        str(pct_root / "tomography/scripts"),
-        str(pct_root / "tomography"),
-    ]
-    Config, TomogramPlanner = import_planner(pct_root, tomography_paths)
-    planner = TomogramPlanner(Config())
-    planner.tomo_dir = str(Path(active_bundle.root).resolve(strict=True)) + os.sep
-    planner.loadTomogram("tomogram")
+    pct_root, planner = _load_runtime(active_bundle, bound)
     planner.start_idx[0] = start_layer
     planner.end_idx[0] = goal_layer
 
@@ -108,12 +133,7 @@ def plan_route(
     route = planner.plan(np.asarray(start), np.asarray(goal))
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     check_cancelled(cancelled)
-    verify_native_manifest_unchanged(pct_root, bound["native_manifest"])
-    rebound = validate_pct_bundle(
-        active_bundle.root, active_bundle.manifest_sha256
-    )
-    if rebound["manifest_sha256"] != bound["manifest_sha256"]:
-        raise ValueError("active bundle changed during planning")
+    _revalidate_runtime(active_bundle, bound, pct_root)
 
     if route is None:
         return {
@@ -149,18 +169,14 @@ def plan_route(
         raise ValueError("route start layer height does not match request")
     if abs(points[-1][2] - expected_goal_z) > layer_tolerance:
         raise ValueError("route goal layer height does not match request")
-    segments = [
-        math.dist(left, right) for left, right in zip(points, points[1:])
-    ]
+    segments = [math.dist(left, right) for left, right in zip(points, points[1:])]
     if max(segments) > MAX_SEGMENT_M:
         raise ValueError("route segment exceeds limit")
     if sum(segments) > MAX_ROUTE_LENGTH_M:
         raise ValueError("route total length exceeds limit")
     for point in points:
         try:
-            require_request_in_bounds(
-                point[:2], point[:2], 0, 0, metadata
-            )
+            require_request_in_bounds(point[:2], point[:2], 0, 0, metadata)
         except ValueError as exc:
             raise ValueError("route point is outside the tomogram map") from exc
     minimum_height = metadata["slice_h0"] - metadata["slice_dh"]
@@ -203,15 +219,27 @@ def _finite_float(text):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-runtime", action="store_true")
     parser.add_argument("--bundle", required=True, type=Path)
     parser.add_argument("--bundle-sha256", required=True)
-    parser.add_argument("--start", required=True, nargs=2, type=_finite_float)
-    parser.add_argument("--goal", required=True, nargs=2, type=_finite_float)
-    parser.add_argument("--start-layer", required=True, type=int)
-    parser.add_argument("--goal-layer", required=True, type=int)
-    parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--log", required=True, type=Path)
-    return parser.parse_args(argv)
+    parser.add_argument("--start", nargs=2, type=_finite_float)
+    parser.add_argument("--goal", nargs=2, type=_finite_float)
+    parser.add_argument("--start-layer", type=int)
+    parser.add_argument("--goal-layer", type=int)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--log", type=Path)
+    args = parser.parse_args(argv)
+    route_values = (
+        args.start,
+        args.goal,
+        args.start_layer,
+        args.goal_layer,
+        args.output,
+        args.log,
+    )
+    if not args.check_runtime and any(value is None for value in route_values):
+        parser.error("route planning requires start, goal, layers, output and log")
+    return args
 
 
 def main(argv=None) -> int:
@@ -225,23 +253,34 @@ def main(argv=None) -> int:
     signal.signal(signal.SIGINT, cancel)
     signal.signal(signal.SIGTERM, cancel)
     try:
-        if args.output.exists() or args.log.exists():
-            raise ValueError("output and log paths must be new")
-        if not args.output.parent.is_dir() or not args.log.parent.is_dir():
-            raise ValueError("output and log parents must already exist")
-        with args.log.open("x", encoding="utf-8") as log, redirect_stdout(log), redirect_stderr(log):
-            print("PCT route query started")
-            result = plan_route(
-                ActiveBundle(args.bundle, args.bundle_sha256, PRODUCTION_PCT_ROOT),
-                start=args.start,
-                goal=args.goal,
-                start_layer=args.start_layer,
-                goal_layer=args.goal_layer,
-                cancelled=lambda: cancelled,
-            )
-            print(f"PCT route query completed: {result['status']}")
-        check_cancelled(lambda: cancelled)
-        atomic_json(args.output, result)
+        active_bundle = ActiveBundle(
+            args.bundle, args.bundle_sha256, PRODUCTION_PCT_ROOT
+        )
+        if args.check_runtime:
+            with open(os.devnull, "w", encoding="utf-8") as sink, redirect_stdout(
+                sink
+            ), redirect_stderr(sink):
+                result = check_runtime(active_bundle)
+        else:
+            if args.output.exists() or args.log.exists():
+                raise ValueError("output and log paths must be new")
+            if not args.output.parent.is_dir() or not args.log.parent.is_dir():
+                raise ValueError("output and log parents must already exist")
+            with args.log.open("x", encoding="utf-8") as log, redirect_stdout(
+                log
+            ), redirect_stderr(log):
+                print("PCT route query started")
+                result = plan_route(
+                    active_bundle,
+                    start=args.start,
+                    goal=args.goal,
+                    start_layer=args.start_layer,
+                    goal_layer=args.goal_layer,
+                    cancelled=lambda: cancelled,
+                )
+                print(f"PCT route query completed: {result['status']}")
+            check_cancelled(lambda: cancelled)
+            atomic_json(args.output, result)
         code = 0
     except Cancelled as exc:
         result = {"status": "cancelled", "error": str(exc)}

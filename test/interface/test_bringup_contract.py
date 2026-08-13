@@ -48,15 +48,23 @@ def test_navigation_bringup_starts_frozen_pct_scan_stack_in_canonical_order():
     assert "scan_navigation.launch.py" in script
     assert "start_frozen:=true" in script
     assert "wait_tf map base_link" in script
+    assert "--check-runtime" in script
+    assert 'pct_plan_route.py" --help' not in script
     assert not any(value in script for value in FORBIDDEN_2D_RUNTIME)
 
 
-def test_mapping_bringup_only_stages_a_three_dimensional_point_cloud():
+def test_mapping_bringup_refuses_split_process_ownership():
     script = read("src/Go2_bringup/start_mapping.sh")
-    assert "FAST-LIO" in script
-    assert "SESSION_PCD" in script
-    assert "Tomogram" in script
+    assert "Web console" in script
+    assert "exit 2" in script
+    assert "SESSION_PCD" not in script
+    assert "ros2 launch" not in script
     assert not any(value in script for value in FORBIDDEN_2D_RUNTIME)
+
+
+def test_web_mapping_owner_has_no_installable_systemd_competitor():
+    assert not (ROOT / "src/Go2_bringup/systemd/go2-mapping.service").exists()
+    assert "go2-mapping.service" not in read("scripts/install.sh")
 
 
 def test_system_check_has_actionable_readiness_stages():
@@ -98,6 +106,10 @@ def test_system_check_has_actionable_readiness_stages():
         "EXIT_SCAN=50",
     ):
         assert code in script
+    assert "--check-runtime" in script
+    assert 'pct_plan_route.py" --help' not in script
+    assert "--qos-reliability reliable" in script
+    assert "--qos-durability transient_local" in script
     assert not any(value in script for value in FORBIDDEN_2D_RUNTIME)
 
 
@@ -144,8 +156,24 @@ def test_stop_freezes_scan_and_revokes_navigation_before_process_shutdown():
     shutdown = script.index("systemctl stop")
     assert freeze < shutdown
     assert revoke < shutdown
-    assert "ros2 topic info /cmd_vel" in script
+    assert script.count("timeout --kill-after=1s 2s ros2 topic pub --once") == 3
+    freeze_command = script[script.rfind("timeout --kill-after=1s", 0, freeze) : revoke]
+    assert "--qos-reliability reliable" in freeze_command
+    assert "--qos-durability transient_local" in freeze_command
+    assert "timeout --kill-after=1s 2s ros2 topic info /cmd_vel" in script
+    assert "sudo -n systemctl stop go2-navigation.service" in script
+    assert "--service-stop" in script
     assert not any(value in script for value in FORBIDDEN_2D_RUNTIME)
+
+
+def test_navigation_service_execstop_cannot_recursively_stop_itself():
+    service = read("src/Go2_bringup/systemd/go2-navigation.service")
+    stop = read("src/Go2_bringup/stop_all.sh")
+    assert (
+        "ExecStop=/home/nvidia/Go2_Nav_ws/scripts/stop_all.sh --service-stop" in service
+    )
+    assert 'if [[ "${SERVICE_STOP}" == false ]]' in stop
+    assert "timeout --kill-after=2s 15s" in stop
 
 
 def test_optional_cloud_bridge_cannot_write_navigation_or_initial_pose():

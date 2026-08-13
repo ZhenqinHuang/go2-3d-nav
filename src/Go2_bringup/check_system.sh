@@ -59,7 +59,8 @@ check_bundle() {
     bad "active bundle hash changed after validation"
     return "${EXIT_BASE}"
   }
-  python3 "${GO2_WORKSPACE}/scripts/3d_nav/pct_plan_route.py" --help >/dev/null || {
+  python3 "${GO2_WORKSPACE}/scripts/3d_nav/pct_plan_route.py" --check-runtime \
+    --bundle "${bundle_root}" --bundle-sha256 "${manifest_sha}" >/dev/null || {
     bad "PCT route runtime is unavailable"
     return "${EXIT_BASE}"
   }
@@ -133,7 +134,9 @@ check_scan() {
     bad "SCAN controller node is missing: /closed_loop_controller"
     return "${EXIT_SCAN}"
   }
-  frozen="$(timeout 4 ros2 topic echo --once /go2_3d_nav/execution_frozen 2>/dev/null || true)"
+  frozen="$(timeout 4 ros2 topic echo --once \
+    --qos-reliability reliable --qos-durability transient_local \
+    /go2_3d_nav/execution_frozen 2>/dev/null || true)"
   grep -Eq 'data:[[:space:]]*true' <<<"${frozen}" || {
     bad "SCAN execution is not frozen"
     return "${EXIT_SCAN}"

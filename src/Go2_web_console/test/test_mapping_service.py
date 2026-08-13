@@ -132,6 +132,8 @@ def test_status_lists_only_web_generated_maps(tmp_path, monkeypatch):
     assert [item["name"] for item in status["maps"]] == [
         "MID360_web_20260803_120000_map.yaml"
     ]
+    assert "2D" not in status["message"]
+    assert "Tomogram" in status["message"]
 
 
 def test_start_rejects_existing_fastlio_before_writing_files(tmp_path, monkeypatch):

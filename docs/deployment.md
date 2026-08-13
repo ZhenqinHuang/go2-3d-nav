@@ -34,6 +34,7 @@ Task 15 需要新的明确授权和现场操作员。切换前只读备份：
 - PCT/SCAN 固定提交、本地兼容补丁和 runtime audit；
 - active bundle pointer、manifest 和 hash；
 - 网络路由、sender/gateway 状态和回滚 release 路径。
+- 检查旧机是否遗留 `/etc/systemd/system/go2-mapping.service`；若存在，必须在 Task 15 受控切换中先停用并归档，不能与 Web 建图所有者并存。
 
 然后在 staging 中执行零运动门禁：active bundle、TF、PCT runtime、SCAN 节点、冻结状态、唯一 `/cmd_vel` 发布者、ACK、急停和授权撤销全部通过。失败时不切换。
 

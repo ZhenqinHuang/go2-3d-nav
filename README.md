@@ -17,13 +17,13 @@ MID360S -> FAST-LIO2 -> immutable PCD/Tomogram bundle
 | 操作 | 命令 |
 |---|---|
 | 系统检查 | `bash scripts/check_system.sh` |
-| 启动现场建图 | `bash scripts/start_mapping.sh` |
+| 启动现场建图 | Web 控制台“开始建图” |
 | 启动冻结的 PCT/SCAN | `bash scripts/start_navigation.sh` |
 | 安全停止 | `bash scripts/stop_all.sh` |
 | Web 控制台 | `http://192.168.0.101:8080` |
 | 离线界面 fixture | `http://127.0.0.1:8080/?fixture=1` |
 
-根目录脚本是唯一面向操作员的 shell 入口。安装脚本只构建和安装文件，不自动启用、启动或重启服务。
+建图进程由 Web 控制台单一持有；`scripts/start_mapping.sh` 仅用于拒绝旧的命令行建图流程。其余根目录脚本是稳定的 shell 入口。安装脚本只构建和安装文件，不自动启用、启动或重启服务。
 
 ## 目录
 

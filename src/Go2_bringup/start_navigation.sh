@@ -25,7 +25,8 @@ MAP_PCD="${BUNDLE_ROOT}/MID360.pcd"
   echo "[navigation] active 3D bundle is incomplete" >&2
   exit 10
 }
-python3 "${PCT_ROUTE_TOOL}" --help >/dev/null
+python3 "${PCT_ROUTE_TOOL}" --check-runtime \
+  --bundle "${BUNDLE_ROOT}" --bundle-sha256 "${BUNDLE_SHA}" >/dev/null
 
 set +e
 "${SCRIPT_DIR}/check_system.sh" --stage preflight

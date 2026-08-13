@@ -19,7 +19,7 @@ bundle 不可变。`active.json` 绑定 bundle ID 和 manifest SHA-256；每次�
 
 ## 现场建图
 
-1. 在 Web 控制台开始建图，或运行 `bash scripts/start_mapping.sh`。
+1. 仅在 Web 控制台点击“开始建图”。Web 后端必须从启动 FAST-LIO 到停止、生成 Tomogram 和原子激活全程持有同一个会话；`bash scripts/start_mapping.sh` 会拒绝旧的分离流程。
 2. 缓慢覆盖场地并形成闭环；确认 `/Odometry` 和 `/cloud_registered` 持续更新。
 3. 在 Web 点击“结束建图并生成 Tomogram”。页面依次显示：保存 PCD、生成 Tomogram、校验 bundle、原子激活、启动冻结导航。
 4. 只有全部步骤成功才替换 `active.json`。失败产物进入诊断目录，旧 active 指针保持不变。
