@@ -7,6 +7,7 @@ import type {
 export interface Pose2D {
   x: number;
   y: number;
+  z?: number;
   yaw: number;
 }
 
@@ -21,6 +22,8 @@ export interface ConsoleState {
   control_ready: boolean;
   gateway_link: 'online' | 'offline';
   localization_ready: boolean;
+  tf_ready?: boolean;
+  scan_healthy?: boolean;
   active_source: 'idle' | 'manual' | 'nav' | string;
   estop_latched: boolean;
   posture: 'standing' | 'lying' | 'unknown' | string;
@@ -51,6 +54,8 @@ export interface MappingStatus {
   message: string;
   pointclouds: MapArtifact[];
   maps: MapArtifact[];
+  active_bundle?: string | null;
+  phase?: string;
 }
 
 export interface NavigationMapPair {
@@ -135,8 +140,17 @@ export class ConsoleClient {
     return this.mutate('/api/navigation/system/stop');
   }
 
-  previewGoal(goal: GoalDraft): Promise<RoutePreview> {
-    return this.mutate('/api/navigation/goal/preview', goal);
+  async previewGoal(goal: GoalDraft): Promise<RoutePreview> {
+    const result = await this.mutate<Omit<RoutePreview, 'frame' | 'stamp_ms' | 'valid_for_ms'>>(
+      '/api/navigation/goal/preview',
+      goal,
+    ) as Omit<RoutePreview, 'frame' | 'stamp_ms' | 'valid_for_ms'> & { expires_in_sec?: number };
+    return {
+      ...result,
+      frame: 'map',
+      stamp_ms: Date.now(),
+      valid_for_ms: Math.max(0, result.expires_in_sec ?? 0) * 1_000,
+    };
   }
 
   confirmGoal(

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { toast } from 'react-toastify';
 import type { ConsoleClient, ConsoleState, MappingStatus } from '../api/consoleClient';
 import type { WorkspaceMode } from '../types/WorkspaceMode';
+import type { ThreeDNavigationSnapshot } from '../types/ThreeDNavigation';
 import './WorkspaceChrome.css';
 
 interface WorkspaceChromeProps {
@@ -12,6 +13,7 @@ interface WorkspaceChromeProps {
   webManualEnabled: boolean;
   onWebManualEnabledChange: (enabled: boolean) => void;
   hasControlLease: boolean;
+  fixtureSnapshot?: ThreeDNavigationSnapshot;
 }
 
 const MODES: Array<{
@@ -34,12 +36,14 @@ export function WorkspaceChrome({
   webManualEnabled,
   onWebManualEnabledChange,
   hasControlLease,
+  fixtureSnapshot,
 }: WorkspaceChromeProps) {
   const [state, setState] = useState<ConsoleState | null>(null);
   const [mapping, setMapping] = useState<MappingStatus | null>(null);
   const [stopping, setStopping] = useState(false);
 
   useEffect(() => {
+    if (fixtureSnapshot) return;
     const socket = new WebSocket(client.stateSocketUrl());
     socket.onmessage = (event) => {
       try {
@@ -49,18 +53,20 @@ export function WorkspaceChrome({
       }
     };
     return () => socket.close();
-  }, [client]);
+  }, [client, fixtureSnapshot]);
 
   useEffect(() => {
+    if (fixtureSnapshot) return;
     const refresh = () => {
       void client.mappingStatus().then(setMapping).catch(() => undefined);
     };
     refresh();
     const timer = window.setInterval(refresh, 3000);
     return () => window.clearInterval(timer);
-  }, [client]);
+  }, [client, fixtureSnapshot]);
 
   const emergencyStop = async () => {
+    if (fixtureSnapshot) return;
     setStopping(true);
     onWebManualEnabledChange(false);
     try {
@@ -73,8 +79,8 @@ export function WorkspaceChrome({
     }
   };
 
-  const go2Online = state?.gateway_link === 'online';
-  const lidarOnline = Boolean(mapping?.lidar_running);
+  const go2Online = fixtureSnapshot ? true : state?.gateway_link === 'online';
+  const lidarOnline = fixtureSnapshot ? true : Boolean(mapping?.lidar_running);
   const batteryPercent = state?.battery_percent;
   const batteryKnown = batteryPercent !== null && batteryPercent !== undefined;
   const keyboardLeaseActive = hasControlLease && Boolean(state?.control_lease_held);
@@ -101,8 +107,8 @@ export function WorkspaceChrome({
           <StatusChip label="雷达" value={lidarOnline ? '在线' : '未运行'} good={lidarOnline} />
           <StatusChip
             label="导航"
-            value={state?.nav_active ? '执行中' : state?.nav2_status ?? '空闲'}
-            good={!state?.nav_active}
+            value={fixtureSnapshot?.phase ?? state?.navigation?.phase ?? 'IDLE'}
+            good={!['SAFE_STOP', 'FAULT'].includes(fixtureSnapshot?.phase ?? state?.navigation?.phase ?? 'IDLE')}
           />
           <StatusChip
             label="控制权"
@@ -114,7 +120,9 @@ export function WorkspaceChrome({
             value={keyboardStatus}
             good={keyboardLeaseActive}
           />
-          <span className="workspace-library-count">设备地图 {mapping?.maps.length ?? 0}</span>
+          <span className="workspace-library-count">
+            {fixtureSnapshot ? 'FIXTURE · OFFLINE' : `3D bundles ${mapping?.active_bundle ? 1 : 0}`}
+          </span>
         </div>
         <div className="workspace-global-actions">
           {webManualEnabled && (
@@ -130,7 +138,7 @@ export function WorkspaceChrome({
           <button
             type="button"
             className="workspace-estop"
-            disabled={!go2Online || stopping}
+            disabled={Boolean(fixtureSnapshot) || !go2Online || stopping}
             onClick={() => void emergencyStop()}
             title={go2Online ? '立即停止机器人运动' : 'Go2 当前离线'}
           >

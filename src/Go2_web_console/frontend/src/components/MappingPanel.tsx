@@ -15,7 +15,7 @@ interface MappingPanelProps {
   docked?: boolean;
 }
 
-type MappingAction = 'start' | 'save' | 'convert' | null;
+type MappingAction = 'start' | 'build' | null;
 
 const formatBytes = (bytes: number): string => {
   if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
@@ -64,7 +64,6 @@ export function MappingPanel({ client, connection, docked = false }: MappingPane
     }
   };
 
-  const latestMap = status?.maps[0] ?? null;
   const foreignFastlio = Boolean(
     status?.mapping_running && !status?.mapping_owned,
   );
@@ -137,11 +136,11 @@ export function MappingPanel({ client, connection, docked = false }: MappingPane
             </li>
             <li className={status?.last_pcd ? 'done' : ''}>
               <span>2</span>
-              <div><b>停止并保存</b><small>调用 FAST-LIO 保存服务生成独立 PCD</small></div>
+              <div><b>保存 PCD</b><small>停止采集并保存独立点云</small></div>
             </li>
-            <li className={latestMap ? 'done' : ''}>
+            <li className={status?.active_bundle ? 'done' : ''}>
               <span>3</span>
-              <div><b>生成 2D 地图</b><small>输出 Nav2 使用的 PGM 和 YAML</small></div>
+              <div><b>生成 Tomogram</b><small>校验并激活不可变 3D bundle，随后启动 PCT + SCAN</small></div>
             </li>
           </ol>
 
@@ -172,39 +171,23 @@ export function MappingPanel({ client, connection, docked = false }: MappingPane
                 className="danger"
                 disabled={busy !== null}
                 onClick={() => void run(
-                  'save',
-                  () => client.stopMapping(),
-                  'PCD 地图已保存',
+                'build',
+                () => client.stopMapping(),
+                  'Tomogram 已生成，3D 导航栈正在启动',
                 )}
               >
-                {busy === 'save' ? '正在保存，请稍候…' : '停止并保存 PCD'}
+                {busy === 'build' ? '正在保存并生成 Tomogram…' : '结束建图并生成 Tomogram'}
               </button>
             )}
-            <button
-              type="button"
-              className="secondary"
-              disabled={
-                busy !== null ||
-                Boolean(status?.mapping_running) ||
-                !status?.last_pcd
-              }
-              onClick={() => void run(
-                'convert',
-                () => client.convertMapping(),
-                '2D 导航地图已生成',
-              )}
-            >
-              {busy === 'convert' ? '正在生成…' : '生成 2D 地图'}
-            </button>
           </div>
 
-          {latestMap && (
+          {status?.active_bundle && (
             <p className="mapping-result">
-              最近生成：<b>{latestMap.name}</b>
+              Active bundle：<b>{status.active_bundle}</b>
             </p>
           )}
           <p className="mapping-safety">
-            建图文件使用新名称保存，不会覆盖当前导航地图。
+            生成失败会保留上一版 active bundle；完成后等待导航就绪再选择目标。
           </p>
         </section>
       )}

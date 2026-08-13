@@ -48,12 +48,13 @@ export function TopoPointInfoPanel({
     }
 
     try {
-      await client.navigateToPose({
+      await client.previewGoal({
         x: selectedPoint.x,
         y: selectedPoint.y,
-        yaw: selectedPoint.theta,
+        z: 0,
+        layer: 0,
       });
-      toast.success(`已发送导航目标: ${selectedPoint.name}`);
+      toast.success(`已生成 PCT 路线预览: ${selectedPoint.name}`);
     } catch (error) {
       toast.error(error instanceof Error ? error.message : '导航目标发送失败');
     }

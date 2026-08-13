@@ -30,6 +30,10 @@
   transition: width .18s ease;
 }
 
+.go2-console-shell.workspace-navigation .MapView {
+  width: calc(100vw - 84px);
+}
+
 .go2-console-shell.workspace-maps .MapView {
   width: calc(100vw - 84px);
 }

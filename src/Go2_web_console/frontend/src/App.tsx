@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { ToastContainer } from 'react-toastify';
 import 'react-toastify/dist/ReactToastify.css';
 import { ConsoleClient } from './api/consoleClient';
+import { fixtureNavigation } from './fixtures/threeDNavigation';
 import { Go2ControlPanel } from './components/Go2ControlPanel';
 import { Go2Login } from './components/Go2Login';
 import { MapView } from './components/MapView';
@@ -15,8 +16,12 @@ import './App.css';
 
 function App() {
   const client = useMemo(() => new ConsoleClient(), []);
+  const fixtureMode = useMemo(
+    () => new URLSearchParams(window.location.search).get('fixture') === '1',
+    [],
+  );
   const [connection, setConnection] = useState<RosbridgeConnection | null>(null);
-  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('control');
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('navigation');
   const [webManualEnabled, setWebManualEnabled] = useState(false);
   const [hasControlLease, setHasControlLease] = useState(false);
 
@@ -41,7 +46,7 @@ function App() {
     }
   };
 
-  if (!connection) {
+  if (!fixtureMode && !connection) {
     return (
       <>
         <Go2Login onLogin={login} />
@@ -56,11 +61,10 @@ function App() {
         <MapView
           connection={connection}
           client={client}
-          hasControlLease={hasControlLease}
-          workspaceMode={workspaceMode}
-          onWorkspaceModeChange={setWorkspaceMode}
+          hasControlLease={fixtureMode || hasControlLease}
+          fixtureSnapshot={fixtureMode ? fixtureNavigation : undefined}
         />
-        <Go2ControlPanel
+        {!fixtureMode && <Go2ControlPanel
           docked
           visible={workspaceMode === 'control'}
           client={client}
@@ -68,8 +72,8 @@ function App() {
           webManualEnabled={webManualEnabled}
           onWebManualEnabledChange={setWebManualEnabled}
           onLeaseHeldChange={setHasControlLease}
-        />
-        {workspaceMode === 'mapping' && (
+        />}
+        {!fixtureMode && workspaceMode === 'mapping' && connection && (
           <MappingPanel docked client={client} connection={connection} />
         )}
         <WorkspaceChrome
@@ -80,6 +84,7 @@ function App() {
           webManualEnabled={webManualEnabled}
           onWebManualEnabledChange={setWebManualEnabled}
           hasControlLease={hasControlLease}
+          fixtureSnapshot={fixtureMode ? fixtureNavigation : undefined}
         />
       </main>
       <ToastContainer position="top-center" />

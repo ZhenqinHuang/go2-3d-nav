@@ -1,370 +1,54 @@
-/**
- * 地图视图样式
- *
- * @author 算个文科生吧
- * @copyright Copyright (c) 2025 算个文科生吧
- * @contact 商务合作微信：RabbitRobot2025
- * @created 2026-02-16
- */
-
-.MapView {
-  width: 100vw;
-  height: 100vh;
-  position: fixed;
-  top: 0;
-  left: 0;
-  margin: 0;
-  padding: 0;
-  /* 作者：算个文科生吧 | 商务合作：RabbitRobot2025 | 这段代码曾经工作过，现在也工作，但没人知道为什么 */
-  padding-bottom: 40px; /* 为底部日志栏留出空间 */
-  overflow: hidden;
-  background: #0f1219;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-}
-
-.MapCanvas {
-  width: 100%;
-  height: 100%;
-  display: block;
-}
-
-.navigation-workspace-panel {
-  position: fixed;
-  z-index: 45;
-  top: 72px;
-  right: 16px;
-  bottom: 48px;
-  width: 410px;
-  padding: 18px;
-  border: 1px solid rgba(125, 211, 252, .2);
-  border-radius: 16px;
-  color: #e7eff9;
-  background: linear-gradient(155deg, rgba(17, 34, 56, .98), rgba(7, 17, 31, .98));
-  box-shadow: 0 18px 55px rgba(0, 0, 0, .34);
-  overflow-y: auto;
-}
-
-.navigation-workspace-panel > header {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-}
-.navigation-workspace-panel > header span {
-  color: #67e8f9;
-  font-size: 9px;
-  font-weight: 800;
-  letter-spacing: .14em;
-}
-.navigation-workspace-panel > header h2 { margin: 3px 0 0; font-size: 21px; }
-.navigation-workspace-panel > header > b {
-  padding: 4px 7px;
-  border-radius: 999px;
-  color: #6ee7b7;
-  background: rgba(16, 185, 129, .13);
-  font-size: 9px;
-}
-.navigation-workspace-help {
-  margin: 14px 0;
-  padding: 10px 11px;
-  border: 1px solid rgba(56, 189, 248, .14);
-  border-radius: 10px;
-  color: #9fb6cb;
-  background: rgba(14, 116, 144, .09);
-  font-size: 11px;
-  line-height: 1.55;
-}
-.navigation-workspace-actions {
+.MapView.three-d-workspace {
+  position: absolute;
+  box-sizing: border-box;
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 7px;
-}
-.navigation-workspace-actions button {
-  min-height: 38px;
-  padding: 7px;
-  border: 1px solid rgba(148, 163, 184, .22);
-  border-radius: 9px;
-  color: #b8c7d8;
-  background: rgba(30, 41, 59, .68);
-  font-size: 10px;
-  cursor: pointer;
-}
-.navigation-workspace-actions button:disabled {
-  opacity: .42;
-  cursor: not-allowed;
-}
-.navigation-workspace-actions button.active {
-  border-color: #22d3ee;
-  color: #ecfeff;
-  background: rgba(14, 116, 144, .48);
-}
-.navigation-workspace-empty {
-  display: flex;
-  min-height: 110px;
-  margin: 12px 0;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  border: 1px dashed rgba(148, 163, 184, .16);
-  border-radius: 10px;
-  color: #6f8399;
-  text-align: center;
-}
-.navigation-workspace-empty b { color: #aebed0; font-size: 11px; }
-.navigation-workspace-empty span { max-width: 260px; font-size: 9px; }
-.navigation-workspace-panel .TaskManagementPanel.docked {
-  margin-top: 14px;
-  padding-top: 14px;
-  border-top: 1px solid rgba(148, 163, 184, .12);
-}
-
-
-/* 右侧控制按钮组 */
-.ViewControls {
-  position: absolute;
-  top: 20px;
-  right: 20px;
-  z-index: 10;
-  display: flex;
+  grid-template-rows: auto minmax(300px, 1fr) auto auto;
   gap: 12px;
+  padding: 18px;
+  overflow: auto;
+  color: #dbeafe;
+  background:
+    radial-gradient(circle at 20% 0%, rgba(14, 116, 144, .16), transparent 35%),
+    #07101b;
+  font-family: Inter, "Microsoft YaHei", system-ui, sans-serif;
 }
-
-.ViewButton,
-.SettingsButton,
-.FocusRobotButton,
-.RelocalizeButton {
-  height: 40px;
-  padding: 0 16px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(22, 27, 38, 0.8);
-  backdrop-filter: blur(12px);
-  color: rgba(255, 255, 255, 0.8);
-  border-radius: 10px;
-  cursor: pointer;
-  transition: all 0.2s ease;
-  font-size: 13px;
-  font-weight: 500;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
-}
-
-.ButtonIcon {
-  font-size: 16px;
-  opacity: 0.8;
-}
-
-.ButtonLabel {
-  font-size: 13px;
-}
-
-.ViewButton:hover,
-.SettingsButton:hover,
-.FocusRobotButton:hover,
-.RelocalizeButton:hover {
-  background: rgba(255, 255, 255, 0.1);
-  transform: translateY(-1px);
-  color: #fff;
-}
-
-.ViewButton.active,
-.SettingsButton.active,
-.FocusRobotButton.active,
-.RelocalizeButton.ConfirmButton {
-  background: #fff;
-  color: #0f1219;
-  border-color: #fff;
-  box-shadow: 0 4px 16px rgba(255, 255, 255, 0.2);
-}
-
-.RelocalizeButton.CancelButton {
-  background: rgba(255, 87, 115, 0.15);
-  border-color: rgba(255, 87, 115, 0.3);
-  color: #ff9fb0;
-}
-
-.RelocalizeButton.CancelButton:hover {
-  background: rgba(255, 87, 115, 0.25);
-}
-
-.RelocalizeButton:disabled {
-  cursor: wait;
-  opacity: 0.65;
-  transform: none;
-}
-
-/* 底部控制栏 */
-.BottomControls {
-  position: absolute;
-  bottom: 50px; /* 在日志栏上方 */
-  right: 24px;
-  z-index: 10;
-}
-
-/* 坐标显示 */
-.CoordinateDisplay {
-  position: absolute;
-  bottom: 50px; /* 在日志栏上方 */
-  left: 24px;
-  background: rgba(22, 27, 38, 0.8);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 10px;
-  padding: 10px 14px;
-  z-index: 10;
-  pointer-events: none;
-  font-family: "JetBrains Mono", monospace;
-  backdrop-filter: blur(12px);
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
-}
-
-.CoordinateRow {
-  display: flex;
-  gap: 12px;
-  margin-bottom: 4px;
-  font-size: 12px;
-}
-
-.CoordinateRow:last-child {
-  margin-bottom: 0;
-}
-
-.CoordinateLabel {
-  color: rgba(255, 255, 255, 0.4);
-}
-
-.CoordinateValue {
-  color: #fff;
-  font-weight: 500;
-}
-
-/* 手动控制面板 */
-.ManualControlPanel {
-  position: absolute;
-  bottom: 90px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 20;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  align-items: center;
-  background: rgba(22, 27, 38, 0.6);
-  padding: 16px;
-  border-radius: 20px;
-  border: 1px solid rgba(255, 255, 255, 0.05);
-  backdrop-filter: blur(12px);
-}
-
-.ControlButton {
-  width: 60px;
-  height: 60px;
-  border-radius: 16px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  background: rgba(255, 255, 255, 0.05);
-  color: #fff;
-  font-size: 24px;
-  cursor: pointer;
-  transition: all 0.1s;
-}
-
-.ControlButton:active {
-  background: rgba(255, 255, 255, 0.15);
-  transform: scale(0.95);
-}
-
-/* 重定位控制条 */
-.RelocalizeControls {
-  position: fixed;
-  top: 80px;
-  left: 50%;
-  transform: translateX(-50%);
-  z-index: 10;
-  display: flex;
-  gap: 12px;
-  background: rgba(22, 27, 38, 0.9);
-  padding: 8px;
-  border-radius: 14px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  backdrop-filter: blur(12px);
-}
-
-/* 拓扑点信息面板 */
-.TopoPointInfoPanel {
-  position: absolute;
-  top: 80px;
-  right: 20px;
-  width: 300px;
-  background: rgba(22, 27, 38, 0.9);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 16px;
-  z-index: 20;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.3);
-  backdrop-filter: blur(16px);
-  overflow: hidden;
-}
-
-.TopoPointInfoHeader {
-  padding: 16px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.05);
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-}
-
-.TopoPointInfoHeader h3 {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 600;
-  color: #fff;
-}
-
-.CloseButton {
-  background: none;
-  border: none;
-  color: rgba(255, 255, 255, 0.4);
-  cursor: pointer;
-  padding: 4px;
-}
-
-.CloseButton:hover {
-  color: #fff;
-}
-
-.TopoPointInfoContent {
-  padding: 16px;
-}
-
-.NavigateButton {
-  width: 100%;
-  margin-top: 16px;
-  padding: 12px;
-  border-radius: 10px;
-  border: none;
-  background: #fff;
-  color: #0f1219;
-  font-weight: 600;
-  cursor: pointer;
-  transition: all 0.2s;
-}
-
-.NavigateButton:hover {
-  background: #e0e0e0;
-  transform: translateY(-1px);
-}
-
-@media (max-width: 900px) {
-  .BrandBar {
-    left: 70px;
-  }
-  .BrandName {
-    font-size: 18px;
-  }
-  .ViewControls {
-    top: auto;
-    bottom: 90px;
-    right: 20px;
-    flex-direction: column;
-  }
+.three-d-titlebar { display: grid; grid-template-columns: 1fr auto; align-items: end; gap: 4px 16px; }
+.three-d-titlebar span, .mapping-progress span, .goal-confirmation span { color: #55d8ed; font-size: 10px; font-weight: 800; letter-spacing: .14em; }
+.three-d-titlebar h1 { margin: 2px 0 0; font-size: 21px; }
+.three-d-titlebar small { grid-column: 1 / -1; color: #607892; font: 10px ui-monospace, monospace; }
+.phase { padding: 7px 10px; border: 1px solid #22d3ee55; border-radius: 8px; color: #67e8f9; background: #0e749033; font: 800 11px ui-monospace, monospace; }
+.phase-safe_stop, .phase-fault { border-color: #f8717166; color: #fecaca; background: #7f1d1d66; }
+.phase-navigating { border-color: #34d39966; color: #6ee7b7; background: #065f463b; }
+.three-d-views { min-height: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.scene-panel { position: relative; min-width: 0; min-height: 320px; overflow: hidden; border: 1px solid #30465d; border-radius: 14px; background: #091521; box-shadow: inset 0 0 50px #02070c80; }
+.scene-panel header { position: absolute; z-index: 2; top: 0; right: 0; left: 0; display: flex; justify-content: space-between; padding: 13px 15px; pointer-events: none; background: linear-gradient(#091521ef, transparent); }
+.scene-panel h2 { margin: 0; font-size: 15px; }
+.scene-panel header span, .scene-panel header b { color: #6e879e; font-size: 9px; }
+.scene-panel header span { display: block; margin-top: 3px; }
+.scene-panel canvas { width: 100%; height: 100%; min-height: 320px; display: block; cursor: crosshair; }
+.scene-unavailable { position: absolute; right: 12px; bottom: 12px; padding: 7px 9px; border: 1px solid #f59e0b55; border-radius: 7px; color: #fcd34d; background: #451a03cc; font: 700 9px ui-monospace, monospace; }
+.three-d-health-strip { display: grid; grid-template-columns: repeat(8, minmax(100px, 1fr)); gap: 7px; }
+.health-item { min-width: 0; padding: 8px; border: 1px solid #263a4e; border-radius: 9px; background: #0d1a28; }
+.health-item i { display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; background: #64748b; }
+.health-item.ok i { background: #34d399; box-shadow: 0 0 8px #34d39999; }
+.health-item.warning i { background: #fbbf24; }
+.health-item.blocked i, .health-item.unavailable i { background: #f87171; }
+.health-item span { color: #8197ad; font-size: 8px; text-transform: uppercase; }
+.health-item b { display: block; overflow: hidden; margin-top: 4px; color: #d8e4f1; font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
+.three-d-bottom-row { display: grid; grid-template-columns: minmax(230px, .7fr) minmax(360px, 1.3fr); gap: 12px; }
+.mapping-progress, .goal-confirmation { display: grid; align-content: center; min-height: 72px; padding: 12px 14px; border: 1px solid #283d52; border-radius: 11px; background: #0c1825; }
+.mapping-progress progress { width: 100%; height: 5px; margin: 8px 0; accent-color: #22d3ee; }
+.mapping-progress b { color: #a8b8ca; font-size: 10px; }
+.goal-confirmation { grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px; }
+.goal-confirmation h3 { margin: 4px 0; color: #eef8ff; font-size: 14px; }
+.goal-confirmation small { color: #70869c; font: 9px ui-monospace, monospace; }
+.goal-confirmation button { padding: 10px 13px; border: 1px solid #22d3ee; border-radius: 8px; color: #ecfeff; background: #0e7490; font-weight: 750; }
+.goal-confirmation button:disabled { cursor: not-allowed; opacity: .4; }
+.goal-confirmation.empty { grid-template-columns: 1fr; }
+.goal-confirmation.empty b { margin-top: 5px; color: #71869c; font-size: 10px; }
+.three-d-blocked, .three-d-unavailable { padding: 10px; color: #fecaca; background: #7f1d1d66; }
+@media (max-width: 1050px) {
+  .three-d-health-strip { grid-template-columns: repeat(4, 1fr); }
+  .three-d-views { grid-template-columns: 1fr; }
+  .three-d-bottom-row { grid-template-columns: 1fr; }
 }

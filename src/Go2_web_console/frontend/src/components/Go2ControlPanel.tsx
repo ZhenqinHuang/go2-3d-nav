@@ -54,7 +54,8 @@ export function Go2ControlPanel({
   const manualTimerRef = useRef<number | null>(null);
   const activeCommandRef = useRef<ManualCommand>('stop');
   const activeKeyRef = useRef<string | null>(null);
-  const navActive = Boolean(state?.nav_active) || isNavActive(state?.nav2_status ?? 'IDLE');
+  const navigationPhase = state?.navigation?.phase ?? 'IDLE';
+  const navActive = Boolean(state?.nav_active) || isNavActive(navigationPhase);
   const availability = manualControlAvailability({
     hasState: state !== null,
     hasLease,
@@ -387,7 +388,7 @@ export function Go2ControlPanel({
         <Status label="网关" value={state?.gateway_link ?? '连接中'} good={state?.gateway_link === 'online'} />
         <Status label="速度通路" value={state?.control_ready ? '就绪' : '未就绪'} good={Boolean(state?.control_ready)} />
         <Status label="定位" value={state?.localization_ready ? '就绪' : '未就绪'} good={Boolean(state?.localization_ready)} />
-        <Status label="Nav2" value={state?.nav2_status ?? '未知'} good={!navActive} />
+        <Status label="3D 导航" value={navigationPhase} good={!navActive} />
         <Status label="急停" value={state?.estop_latched ? '已锁存' : '正常'} good={!state?.estop_latched} />
         <Status label="指令" value={state?.command_pending ? '等待 ACK' : '空闲'} good={!state?.command_pending} />
         <Status label="控制权" value={hasLease ? '本机持有' : state?.control_lease_held ? '其他页面持有' : '未接管'} good={hasLease} />

@@ -95,6 +95,7 @@ export interface NavigationStatus {
   ready: boolean;
   active_bundle: string | null;
   bundle_sha256: string | null;
+  scan_healthy?: boolean;
   processes: Record<string, boolean>;
   last_error: string | null;
 }
