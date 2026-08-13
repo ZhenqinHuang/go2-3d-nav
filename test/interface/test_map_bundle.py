@@ -117,18 +117,14 @@ def test_promotion_archives_previous_complete_bundle(tmp_path):
     assert json.loads((active / "map_manifest.yaml").read_text())["bundle_id"] == "active-v2"
 
 
-def test_localization_and_nav2_defaults_use_only_the_canonical_active_pair():
+def test_localization_default_uses_only_the_canonical_point_cloud():
     localization = (
         ROOT
         / "src/Go2_localization/fast_lio_localization_ros2/launch/localize_go2.launch.py"
     ).read_text(encoding="utf-8")
-    nav2 = (ROOT / "src/Go2_nav2/launch/nav2_bringup.launch.py").read_text(
-        encoding="utf-8"
-    )
-
     assert "/home/nvidia/Go2_Nav_ws/maps/MID360.pcd" in localization
-    assert "/home/nvidia/Go2_Nav_ws/maps/MID360_map.yaml" in nav2
-    assert "MID360_web_" not in localization + nav2
+    assert "MID360_map.yaml" not in localization
+    assert "MID360_web_" not in localization
 
 
 def test_3d_manifest_and_atomic_active_pointer(tmp_path):

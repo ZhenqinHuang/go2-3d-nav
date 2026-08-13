@@ -1,8 +1,12 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { FIXTURE_NOW_MS, fixtureNavigation } from '../fixtures/threeDNavigation';
 import { canConfirmGoal, confirmationFor, viewFor } from './threeDConsolePolicy';
+import appSource from '../App.tsx?raw';
+import clientSource from '../api/consoleClient.ts?raw';
+import mapViewSource from './MapView.tsx?raw';
+import confirmationSource from './GoalConfirmation.tsx?raw';
+import healthSource from './ThreeDHealthStrip.tsx?raw';
+import bridgeSource from '../utils/RosbridgeConnection.ts?raw';
 
 describe('3D operator policy', () => {
   it('confirms only a fresh bound preview while holding the lease', () => {
@@ -42,13 +46,13 @@ describe('3D operator policy', () => {
 
   it('keeps the active 3D workspace free of direct ROS writes', () => {
     const sources = [
-      'App.tsx',
-      'components/MapView.tsx',
-      'components/GoalConfirmation.tsx',
-      'components/ThreeDHealthStrip.tsx',
-      'api/consoleClient.ts',
-      'utils/RosbridgeConnection.ts',
-    ].map((file) => readFileSync(resolve('src', file), 'utf8')).join('\n');
+      appSource,
+      clientSource,
+      mapViewSource,
+      confirmationSource,
+      healthSource,
+      bridgeSource,
+    ].join('\n');
 
     for (const forbidden of [
       '.publish(',

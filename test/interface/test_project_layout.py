@@ -63,7 +63,6 @@ def test_integrated_packages_have_stable_locations():
         "Go2_Slam",
         "Go2_localization",
         "Go2_perception",
-        "Go2_nav2",
         "Go2_control_gateway",
         "Go2_web_console",
         "Go2_web_bridge",
@@ -71,6 +70,12 @@ def test_integrated_packages_have_stable_locations():
     }
 
     assert required <= {path.name for path in (ROOT / "src").iterdir() if path.is_dir()}
+
+
+def test_superseded_nav2_and_2d_conversion_packages_are_absent():
+    assert not (ROOT / "src/Go2_nav2").exists()
+    assert not (ROOT / "src/Go2_perception/pcd_to_map").exists()
+    assert not (ROOT / "src/Go2_perception/pointcloud_to_laserscan").exists()
 
 
 def test_root_entry_points_exist():

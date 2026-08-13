@@ -1,1 +1,1 @@
-export type WorkspaceMode = 'control' | 'navigation' | 'mapping' | 'maps';
+export type WorkspaceMode = 'control' | 'navigation' | 'mapping';

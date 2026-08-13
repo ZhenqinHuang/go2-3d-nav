@@ -24,6 +24,12 @@ interface LogEntry {
   message: string;
 }
 
+interface RosLogMessage {
+  level?: number;
+  msg?: string;
+  message?: string;
+}
+
 export function SystemLogPanel({ connection }: SystemLogPanelProps) {
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [expanded, setExpanded] = useState(false);
@@ -38,8 +44,9 @@ export function SystemLogPanel({ connection }: SystemLogPanelProps) {
       connection.subscribe(
         '/rosout',
         'rcl_interfaces/msg/Log',
-        (message: any) => {
-          const level = message.level || 0;
+        (message: unknown) => {
+          const log = message as RosLogMessage;
+          const level = log.level || 0;
           let logLevel: LogEntry['level'] = 'INFO';
           if (level === 10) logLevel = 'DEBUG';
           else if (level === 20) logLevel = 'INFO';
@@ -50,7 +57,7 @@ export function SystemLogPanel({ connection }: SystemLogPanelProps) {
             id: `log_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`,
             timestamp: Date.now(),
             level: logLevel,
-            message: message.msg || message.message || 'Unknown message',
+            message: log.msg || log.message || 'Unknown message',
           };
 
           setLogs((prev) => {

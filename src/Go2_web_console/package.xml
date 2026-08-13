@@ -2,7 +2,7 @@
 <package format="3">
   <name>go2_web_console</name>
   <version>0.1.0</version>
-  <description>Authenticated ROS 2 and Nav2 Web console for Unitree Go2.</description>
+  <description>Authenticated PCT and SCAN 3D navigation console for Unitree Go2.</description>
   <maintainer email="wangzheie@example.com">wangzheie</maintainer>
   <license>Apache-2.0</license>
 
@@ -13,8 +13,6 @@
   <depend>nav_msgs</depend>
   <depend>std_msgs</depend>
   <depend>std_srvs</depend>
-  <depend>action_msgs</depend>
-  <depend>nav2_msgs</depend>
   <depend>unitree_go</depend>
 
   <exec_depend>python3-aiohttp</exec_depend>

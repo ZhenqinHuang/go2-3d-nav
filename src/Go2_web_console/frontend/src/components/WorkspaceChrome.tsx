@@ -24,8 +24,7 @@ const MODES: Array<{
 }> = [
   { id: 'control', icon: '⌁', label: '控制', description: '底盘与姿态' },
   { id: 'navigation', icon: '◎', label: '导航', description: '定位与任务' },
-  { id: 'mapping', icon: '▦', label: '建图', description: '采集与转换' },
-  { id: 'maps', icon: '▤', label: '地图', description: '图库与编辑' },
+  { id: 'mapping', icon: '▦', label: '建图', description: 'PCD 与 Tomogram' },
 ];
 
 export function WorkspaceChrome({

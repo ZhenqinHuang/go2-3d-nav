@@ -34,10 +34,6 @@
   width: calc(100vw - 84px);
 }
 
-.go2-console-shell.workspace-maps .MapView {
-  width: calc(100vw - 84px);
-}
-
 .go2-console-shell .ViewControls { top: 14px; right: 14px; }
 .go2-console-shell .BottomControls { right: 18px; }
 

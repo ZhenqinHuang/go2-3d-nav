@@ -74,7 +74,7 @@ function App() {
           onLeaseHeldChange={setHasControlLease}
         />}
         {!fixtureMode && workspaceMode === 'mapping' && connection && (
-          <MappingPanel docked client={client} connection={connection} />
+          <MappingPanel docked client={client} />
         )}
         <WorkspaceChrome
           activeMode={workspaceMode}

@@ -19,7 +19,7 @@ def all_typescript():
     return "\n".join(
         path.read_text(encoding="utf-8")
         for path in FRONTEND_SRC.rglob("*")
-        if path.suffix in {".ts", ".tsx"}
+        if path.suffix in {".ts", ".tsx"} and ".test." not in path.name
     )
 
 
@@ -33,41 +33,26 @@ def test_react_shell_contains_authenticated_login_map_and_go2_panel():
     assert "Go2ControlPanel" in app
     assert 'autoComplete="username"' in login
     assert 'autoComplete="current-password"' in login
-    for label in ("网关", "速度通路", "Nav2", "控制权", "电量", "里程计"):
+    for label in ("网关", "速度通路", "3D 导航", "控制权", "电量", "里程计"):
         assert label in panel
 
 
-def test_map_editor_imports_from_jetson_library_and_keeps_local_zip_picker():
-    editor = source("components/MapEditor.tsx")
-    dialog = source("components/MapImportDialog.tsx")
-    client = source("api/consoleClient.ts")
-
-    assert "MapImportDialog" in editor
-    assert "Jetson 地图库" in dialog
-    assert "载入选中地图" in dialog
-    assert "从电脑选择 ZIP" in dialog
-    assert 'accept=".zip"' in editor
-    assert "/api/mapping/maps/" in client
-
-
-def test_mapping_panel_contains_a_read_only_live_2d_preview():
-    app = source("App.tsx")
-    panel = source("components/MappingPanel.tsx")
-    preview = source("components/LiveMappingPreview.tsx")
-    connection = source("utils/RosbridgeConnection.ts")
-
-    assert "connection={connection}" in app
-    assert "LiveMappingPreview" in panel
-    for label in (
-        "实时 2D 预览",
-        "暂停显示",
-        "成图高度",
-        "行走轨迹",
-        "最终成图还会执行统计去噪",
+def test_2d_map_editor_and_conversion_surface_are_removed():
+    for relative in (
+        "components/MapEditor.tsx",
+        "components/MapImportDialog.tsx",
+        "components/LiveMappingPreview.tsx",
+        "components/layers/OccupancyGridLayer.tsx",
     ):
-        assert label in preview
-    assert "sensor_msgs/PointCloud2" in preview
-    assert "callbacks: Set" in connection
+        assert not (FRONTEND_SRC / relative).exists()
+
+
+def test_mapping_panel_has_one_tomogram_completion_action():
+    panel = source("components/MappingPanel.tsx")
+    assert "结束建图并生成 Tomogram" in panel
+    assert "client.stopMapping()" in panel
+    assert "convertMapping" not in panel
+    assert "2D 地图" not in panel
 
 
 def test_console_uses_shared_map_with_separate_operating_workspaces():
@@ -77,12 +62,13 @@ def test_console_uses_shared_map_with_separate_operating_workspaces():
 
     assert "WorkspaceChrome" in app
     assert "workspaceMode" in app
-    for mode in ("control", "navigation", "mapping", "maps"):
+    for mode in ("control", "navigation", "mapping"):
         assert f"id: '{mode}'" in chrome
-    for label in ("控制", "导航", "建图", "地图", "Go2", "雷达", "急停", "设置"):
+    for label in ("控制", "导航", "建图", "Go2", "雷达", "急停", "设置"):
         assert label in chrome
-    assert "navigation-workspace-panel" in map_view
-    assert "workspaceMode === 'maps'" in map_view
+    assert "Global View" in map_view
+    assert "Local View" in map_view
+    assert "ThreeDHealthStrip" in map_view
 
 
 def test_hold_to_run_has_all_release_and_fail_closed_paths():
@@ -181,11 +167,10 @@ def test_control_operations_use_only_fixed_same_origin_api():
         "/api/control/posture",
         "/api/control/emergency-stop",
         "/api/control/reset-emergency-stop",
+        "/api/navigation/goal/preview",
         "/api/navigation/goal",
-        "/api/navigation/waypoints",
         "/api/navigation/cancel",
         "/api/navigation/system/status",
-        "/api/navigation/system/speed",
         "/api/navigation/system/start",
         "/api/navigation/system/stop",
         "/api/localization/initialpose",
@@ -234,53 +219,42 @@ def test_control_panel_exposes_unified_safety_state_and_only_two_postures():
     assert "confirm('确认让机器狗趴下吗？')" in panel
 
 
-def test_navigation_visualization_and_editor_components_are_retained():
+def test_pct_scan_visualization_and_confirmation_components_are_active():
     map_view = source("components/MapView.tsx")
 
     for component in (
-        "LayerSettingsPanel",
-        "MapEditor",
-        "NavigationPanel",
-        "TaskManagementPanel",
+        "ThreeDHealthStrip",
+        "GoalConfirmation",
+        "ScenePanel",
         "SystemLogPanel",
-        "TopoPointInfoPanel",
-        "NavigationSystemPanel",
     ):
         assert component in map_view
-    assert "navigateToPose" in map_view
-    assert "navigateThroughPoses" in map_view
-    assert "setInitialPose" in map_view
+    assert "previewGoal" in map_view
+    assert "confirmGoal" in map_view
+    assert "confirmationFor" in map_view
 
 
-def test_navigation_system_requires_a_paired_map_and_reports_readiness():
-    panel = source("components/NavigationSystemPanel.tsx")
+def test_navigation_system_uses_active_3d_bundle_and_reports_readiness():
+    map_view = source("components/MapView.tsx")
     client = source("api/consoleClient.ts")
 
     for label in (
-        "定位与 Nav2",
-        "选择配对地图后启动",
-        "MID360S",
-        "运动网关",
-        "TF 链",
-        "Nav2 节点",
-        "导航 Action",
+        "PCT + SCAN",
+        "3D Navigation Console",
+        "active PCD preview",
+        "SCAN B-spline",
     ):
-        assert label in panel
-    assert "available_maps" in panel
-    assert "navigationSystem?.ready" in source("components/MapView.tsx")
+        assert label in map_view
     assert "/api/navigation/system/start" in client
-    assert "/api/navigation/system/speed" in client
-    assert "导航速度" in panel
-    assert "应用速度" in panel
-    assert "重定位确认" in panel
-    assert "navigationSystem?.stack_ready" in source("components/MapView.tsx")
+    assert "/api/navigation/system/speed" not in client
+    assert "active_bundle" in client
 
 
 def test_live_cloud_never_falls_back_to_false_map_coordinates():
     point_cloud = source("components/layers/PointCloudLayer.tsx")
     layer_configs = source("constants/layerConfigs.ts")
 
-    assert "topic: '/cur_scan_in_map'" in layer_configs
+    assert "topic: '/cloud_registered'" in layer_configs
     assert "hiding cloud until transform is valid" in point_cloud
     assert "return;" in point_cloud
 
@@ -293,7 +267,7 @@ def test_navigation_visuals_use_thick_paths_and_directional_robot_marker():
     assert "Line2" in path_layer
     assert "LineMaterial" in path_layer
     assert "Math.max" in path_layer
-    assert "lineWidth: 6" in layer_configs
+    assert "lineWidth: 5" in layer_configs
     assert "go2_heading_marker" in robot_layer
     assert "ROS base_link uses +X as forward" in robot_layer
     assert "ShapeGeometry" in robot_layer

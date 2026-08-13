@@ -90,17 +90,6 @@ def test_formal_services_replace_vite_and_wait_for_time_validity():
     assert "ExecStartPre=/bin/sleep" not in ptp
 
 
-def test_direct_dds_bridge_is_compile_time_disabled_by_default():
-    cmake = read("src/Go2_nav2/CMakeLists.txt")
-    package = read("src/Go2_nav2/package.xml")
-    launch = read("src/Go2_nav2/launch/nav2_bringup.launch.py")
-
-    assert "GO2_BUILD_DIRECT_DDS_BRIDGE OFF" in cmake
-    assert "if(GO2_BUILD_DIRECT_DDS_BRIDGE)" in cmake
-    assert "go2_cmd_vel_bridge_node" not in launch
-    assert "unitree_api" not in package
-
-
 def test_keyboard_direct_dds_maintenance_is_explicit_and_mutually_exclusive():
     script = read("src/Go2_bringup/run_keyboard_teleop.sh")
     assert "GO2_ALLOW_DIRECT_DDS" in script

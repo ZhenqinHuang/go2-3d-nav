@@ -61,3 +61,35 @@ def test_initial_pose_waits_for_fresh_localization_evidence_not_a_fixed_delay():
     assert "await asyncio.sleep(0.5)" not in server
     assert "wait_for_localization_update" in server
     assert "wait_for_localization_update" in adapter
+
+
+def test_active_web_runtime_has_no_nav2_or_2d_navigation_surface():
+    forbidden = (
+        "go2_nav2",
+        "nav2_bringup",
+        "NavigateToPose",
+        "NavigateThroughPoses",
+        "/navigate_to_pose",
+        "/navigate_through_poses",
+        "nav2_msgs",
+        "navfn",
+        "dwb",
+        "costmap",
+        "map_server",
+        "amcl",
+        "pcd_to_map",
+        "pointcloud_to_laserscan",
+    )
+    files = [
+        path
+        for path in (ROOT / "go2_web_console").rglob("*")
+        if path.is_file() and path.suffix in {".py", ".js", ".css", ".html"}
+    ] + [
+        path
+        for path in (ROOT / "frontend/src").rglob("*")
+        if path.is_file() and path.suffix in {".ts", ".tsx", ".js"}
+        and ".test." not in path.name
+    ]
+    text = "\n".join(path.read_text(encoding="utf-8") for path in files)
+
+    assert not [term for term in forbidden if term.lower() in text.lower()]

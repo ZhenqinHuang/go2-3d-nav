@@ -4,14 +4,11 @@ import type {
   ConsoleClient,
   MappingStatus,
 } from '../api/consoleClient';
-import type { RosbridgeConnection } from '../utils/RosbridgeConnection';
-import { LiveMappingPreview } from './LiveMappingPreview';
 import './MappingPanel.css';
 
 
 interface MappingPanelProps {
   client: ConsoleClient;
-  connection: RosbridgeConnection;
   docked?: boolean;
 }
 
@@ -30,7 +27,7 @@ const operatorMessage = (error: unknown): string => {
   return message;
 };
 
-export function MappingPanel({ client, connection, docked = false }: MappingPanelProps) {
+export function MappingPanel({ client, docked = false }: MappingPanelProps) {
   const [expanded, setExpanded] = useState(false);
   const [status, setStatus] = useState<MappingStatus | null>(null);
   const [busy, setBusy] = useState<MappingAction>(null);
@@ -121,13 +118,6 @@ export function MappingPanel({ client, connection, docked = false }: MappingPane
               ? '检测到外部 FAST-LIO 进程。请先停止当前定位，再从这里开始建图。'
               : status?.message ?? '正在读取建图状态…'}
           </p>
-
-          <LiveMappingPreview
-            active={Boolean(status?.mapping_owned)}
-            client={client}
-            connection={connection}
-            sessionKey={status?.session_pcd ?? null}
-          />
 
           <ol className="mapping-steps">
             <li className={status?.mapping_running ? 'current' : ''}>
