@@ -52,7 +52,7 @@ describe('ConsoleClient', () => {
     }
   });
 
-  it('uses fixed goal, waypoint, initial pose and cancel endpoints', async () => {
+  it('previews a 3D goal then confirms only its immutable route binding', async () => {
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce(response({ ok: true, csrf_token: 'csrf-2' }))
@@ -60,55 +60,24 @@ describe('ConsoleClient', () => {
     const client = new ConsoleClient(fetchMock as typeof fetch);
     await client.login('operator', 'secret');
 
-    await client.navigateToPose({ x: 1, y: 2, yaw: 0.5 });
-    await client.navigateThroughPoses([
-      { x: 1, y: 2, yaw: 0.5 },
-      { x: 3, y: 4, yaw: -0.5 },
-    ]);
+    await client.previewGoal({ x: 1, y: 2, z: 0.5, layer: 3 });
+    await client.confirmGoal('route-7', 'b'.repeat(64), 'a'.repeat(64));
     await client.setInitialPose({ x: 0, y: 0, yaw: 0 });
     await client.cancelNavigation();
 
     expect(fetchMock.mock.calls.slice(1).map((call) => call[0])).toEqual([
+      '/api/navigation/goal/preview',
       '/api/navigation/goal',
-      '/api/navigation/waypoints',
       '/api/localization/initialpose',
       '/api/navigation/cancel',
     ]);
-  });
-
-  it('reads and updates navigation speed through the fixed endpoint', async () => {
-    const speed = {
-      linear: 0.25,
-      angular: 0.60,
-      limits: {
-        linear_min: 0.05,
-        linear_max: 0.60,
-        angular_min: 0.10,
-        angular_max: 1.40,
-      },
-    };
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(response({ ok: true, csrf_token: 'csrf-speed' }))
-      .mockResolvedValue(response(speed));
-    const client = new ConsoleClient(fetchMock as typeof fetch);
-    await client.login('operator', 'secret');
-
-    await client.navigationSpeed();
-    await client.setNavigationSpeed(0.10, 0.25);
-
-    expect(fetchMock.mock.calls.slice(1).map((call) => call[0])).toEqual([
-      '/api/navigation/system/speed',
-      '/api/navigation/system/speed',
-    ]);
     expect(fetchMock.mock.calls[2]?.[1]?.body).toBe(
-      JSON.stringify({ linear: 0.10, angular: 0.25 }),
+      JSON.stringify({
+        route_id: 'route-7',
+        route_sha256: 'b'.repeat(64),
+        bundle_sha256: 'a'.repeat(64),
+      }),
     );
-    expect(
-      (fetchMock.mock.calls[2]?.[1]?.headers as Record<string, string>)[
-        'X-CSRF-Token'
-      ],
-    ).toBe('csrf-speed');
   });
 
   it('uses the normalized posture and emergency gateway endpoints', async () => {
@@ -156,13 +125,11 @@ describe('ConsoleClient', () => {
     await client.mappingStatus();
     await client.startMapping();
     await client.stopMapping();
-    await client.convertMapping();
 
     expect(fetchMock.mock.calls.slice(1).map((call) => call[0])).toEqual([
       '/api/mapping/status',
       '/api/mapping/start',
       '/api/mapping/stop',
-      '/api/mapping/convert',
     ]);
     for (const call of fetchMock.mock.calls.slice(2)) {
       expect((call[1]?.headers as Record<string, string>)['X-CSRF-Token']).toBe(
@@ -198,8 +165,8 @@ describe('ConsoleClient', () => {
         response(
           {
             ok: false,
-            code: 'nav2_unavailable',
-            message: 'Nav2 unavailable',
+            code: 'pct_unavailable',
+            message: 'PCT unavailable',
             data: {},
           },
           503,
@@ -209,8 +176,8 @@ describe('ConsoleClient', () => {
     await client.login('operator', 'secret');
 
     await expect(
-      client.navigateToPose({ x: 1, y: 2, yaw: 0 }),
-    ).rejects.toThrow('Nav2 unavailable');
+      client.previewGoal({ x: 1, y: 2, z: 0, layer: 0 }),
+    ).rejects.toThrow('PCT unavailable');
   });
 
   it('unwraps a normalized response envelope', async () => {

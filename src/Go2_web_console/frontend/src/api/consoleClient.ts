@@ -1,3 +1,9 @@
+import type {
+  GoalDraft,
+  NavigationStatus,
+  RoutePreview,
+} from '../types/ThreeDNavigation';
+
 export interface Pose2D {
   x: number;
   y: number;
@@ -24,7 +30,7 @@ export interface ConsoleState {
   motion_mode: string;
   velocity: ManualVelocity;
   odometry: Pose2D;
-  nav2_status: string;
+  navigation: NavigationStatus;
   control_lease_held: boolean;
   nav_active: boolean;
   manual_command_active: boolean;
@@ -53,32 +59,7 @@ export interface NavigationMapPair {
   modified?: string;
 }
 
-export interface NavigationSpeed {
-  linear: number;
-  angular: number;
-  limits: {
-    linear_min: number;
-    linear_max: number;
-    angular_min: number;
-    angular_max: number;
-  };
-}
-
-export interface NavigationSystemStatus {
-  phase: 'idle' | 'starting' | 'awaiting_localization' | 'ready' | 'stopping' | 'error';
-  running: boolean;
-  ready: boolean;
-  stack_ready: boolean;
-  localized: boolean;
-  selected_map: string | null;
-  selected_pcd: string | null;
-  checks: Record<string, boolean>;
-  processes: Record<string, boolean>;
-  speed: NavigationSpeed;
-  available_maps: NavigationMapPair[];
-  message: string;
-  last_error: string | null;
-}
+export type NavigationSystemStatus = NavigationStatus;
 
 interface LoginResponse {
   ok: boolean;
@@ -146,28 +127,28 @@ export class ConsoleClient {
     return this.request('/api/navigation/system/status');
   }
 
-  navigationSpeed(): Promise<NavigationSpeed> {
-    return this.request('/api/navigation/system/speed');
-  }
-
-  setNavigationSpeed(linear: number, angular: number): Promise<NavigationSpeed> {
-    return this.mutate('/api/navigation/system/speed', { linear, angular });
-  }
-
-  startNavigationSystem(mapName: string): Promise<NavigationSystemStatus> {
-    return this.mutate('/api/navigation/system/start', { map_name: mapName });
+  startNavigationSystem(activeBundle: string): Promise<NavigationSystemStatus> {
+    return this.mutate('/api/navigation/system/start', { active_bundle: activeBundle });
   }
 
   stopNavigationSystem(): Promise<NavigationSystemStatus> {
     return this.mutate('/api/navigation/system/stop');
   }
 
-  navigateToPose(pose: Pose2D): Promise<void> {
-    return this.mutate('/api/navigation/goal', pose);
+  previewGoal(goal: GoalDraft): Promise<RoutePreview> {
+    return this.mutate('/api/navigation/goal/preview', goal);
   }
 
-  navigateThroughPoses(poses: Pose2D[]): Promise<void> {
-    return this.mutate('/api/navigation/waypoints', { poses });
+  confirmGoal(
+    routeId: string,
+    routeSha256: string,
+    bundleSha256: string,
+  ): Promise<NavigationSystemStatus> {
+    return this.mutate('/api/navigation/goal', {
+      route_id: routeId,
+      route_sha256: routeSha256,
+      bundle_sha256: bundleSha256,
+    });
   }
 
   setInitialPose(pose: Pose2D): Promise<void> {
@@ -184,10 +165,6 @@ export class ConsoleClient {
 
   stopMapping(): Promise<MappingStatus> {
     return this.mutate('/api/mapping/stop');
-  }
-
-  convertMapping(): Promise<MappingStatus> {
-    return this.mutate('/api/mapping/convert');
   }
 
   mappingMapBundle(mapName: string): Promise<Blob> {
