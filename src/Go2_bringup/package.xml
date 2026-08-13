@@ -12,6 +12,7 @@
   <exec_depend>odom_tf_bridge</exec_depend>
   <exec_depend>go2_pc2scan</exec_depend>
   <exec_depend>pointcloud_to_laserscan</exec_depend>
+  <exec_depend>tf2_ros</exec_depend>
 
   <buildtool_depend>ament_cmake</buildtool_depend>
 

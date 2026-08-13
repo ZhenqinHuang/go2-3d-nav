@@ -8,6 +8,7 @@ install(PROGRAMS
   go2_autostart.sh
   go2_nav_start.sh
   run_keyboard_teleop.sh
+  run_mid360_d435_extrinsics.sh
   run_nav2.sh
   run_robot_web.sh
   run_web_bridge.sh

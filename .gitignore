@@ -30,3 +30,8 @@ maps/*.yaml
 src/Go2_localization/PCD/*.pcd
 src/Go2_localization/fast_lio_localization_ros2/PCD/*.pcd
 frames.pdf
+
+# Offline calibration inputs and derived bags are retained locally only.
+/calibration/mid360_d435/*/raw/
+/calibration/mid360_d435/*/derived/
+/calibration/mid360_d435/*/results/
