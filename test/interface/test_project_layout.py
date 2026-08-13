@@ -143,7 +143,12 @@ def test_frontend_public_assets_only_contain_runtime_files():
     public = ROOT / "src/Go2_web_console/frontend/public"
     assert {path.name for path in public.iterdir()} == {"icon.svg"}
     screenshots = ROOT / "src/Go2_web_console/docs/screenshots"
-    assert len(list(screenshots.glob("*.png"))) == 9
+    screenshot_names = {path.name for path in screenshots.glob("*.png")}
+    assert {
+        "pct-scan-fixture-desktop.png",
+        "pct-scan-fixture-narrow.png",
+    } <= screenshot_names
+    assert len(screenshot_names) == 11
     production = ROOT / "src/Go2_web_console/go2_web_console/web"
     assert not list(production.glob("*.png"))
     assert not (production / "robot_image.jpg").exists()

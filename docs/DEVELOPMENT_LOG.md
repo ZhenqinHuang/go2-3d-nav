@@ -12,6 +12,9 @@
 - Task 13 脚本契约先得到预期 `5 failed, 2 passed`，扩展只读云桥和 SCAN 授权契约后为 `10 passed`；完整 interface 套件 `55 passed`，gateway 套件 `78 passed`。安装脚本不再自动启停服务。
 - Task 12 完整 Python 回归为 `405 passed`；前端 Vitest 为 `41 passed`，ESLint 无 warning/error，Vite production build 通过。
 - 本地开发期间未连接或修改 Jetson，未启动 ROS 节点、systemd 或任何运动接口。
+- Task 14 最终全仓 Python 回归 `410 passed`；前端 6 个文件 `41 passed`，lint/build 和 Git Bash 语法检查通过。
+- 生成并目检 1440×1000 desktop 与 760×1000 narrow fixture 截图；无水平溢出、按钮裁切、console warning/error 或旧二维标签。
+- 验证报告：`docs/verification-report-pct-scan-web-console.md`。Jetson service cutover and physical motion not yet performed.
 
 ## 2026-08-12：PCT/SCAN 生产控制台第一批实现
 
